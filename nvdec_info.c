@@ -179,10 +179,10 @@ static int query_live(struct gpu *g, int minor, const char *ver_override)
     rc = nvrm_alloc(ctl, hClient, hClient, &hDev, NV01_DEVICE_0, NULL, 0);
     if (rc) {
         fprintf(stderr, "  device alloc without params failed (%d); retrying with params\n", rc);
-        rc = nvrm_alloc_device(ctl, hClient, hDev, (uint32_t)minor);
+        rc = nvrm_alloc_device(ctl, hClient, &hDev, (uint32_t)minor);
     }
     if (step("alloc_device", rc)) return -1;
-    if (step("alloc_subdevice", nvrm_alloc_subdevice(ctl, hClient, hDev, hSub, 0))) return -1;
+    if (step("alloc_subdevice", nvrm_alloc_subdevice(ctl, hClient, hDev, &hSub, 0))) return -1;
 
     unsigned n = 0;
     nvrm_get_classlist(ctl, hClient, hDev, g->classes, NVRM_CLASSLIST_V2_MAX, &n, &v2, &v1);

@@ -4,6 +4,16 @@
 
 This document describes the NVIDIA VDPAU decoder API at the kernel driver level, bypassing the standard `libvdpau` library. All information has been reverse-engineered from `libvdpau_nvidia.so` version 615.78.08 running on NVIDIA GeForce RTX 5070.
 
+The kernel-only MPEG-2 prototype directly imports its VRAM-backed decode/reference DMA-BUFs into EGL for display. The bundled SMPTE and moving samples match VDPAU. See [MPEG-2 through NVIDIA RM and NVDEC](docs/mpeg2-nvdec.md) for the implementation and verification commands.
+
+## Implementation guides
+
+1. [RM kernel API](docs/rm-kernel-api.md) covers Linux ioctl requests, parameter blocks and return values.
+2. [GPU initialization and object classes](docs/gpu-initialization.md) covers GPU selection, fd association, the RM object tree and channel setup.
+3. [MPEG-2 decoding and display](docs/mpeg2-nvdec.md) covers firmware inputs, command submission, references, display order and DMA-BUF export.
+
+See the [NVDEC surface matrix](docs/nvdec-surfaces.md) for codec and bit-depth coverage. The [AV1 keyframe replay](docs/av1-nvdec.md) records the first kernel-only AV1 decode and its captured buffer inputs.
+
 ## Files in This Project
 
 ```
@@ -39,6 +49,10 @@ RMTRACE_OUT=decode.log LD_PRELOAD=$PWD/rmtrace.so mpv --hwdec=vdpau-copy --vo=nu
 ```
 
 ---
+
+## Early VDPAU reverse-engineering notes
+
+The historical notes below preserve the initial disassembly and capability findings. Follow the implementation guides above for the verified allocation and decode sequence.
 
 ## 1. Initialization Sequence
 
