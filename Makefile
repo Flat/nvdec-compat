@@ -4,7 +4,10 @@ nvrm_test: nvrm.c
 rmtrace: rmtrace.c
 	gcc -std=gnu23 -shared -fPIC -O1 -Wall -Wextra -o rmtrace.so rmtrace.c -ldl
 
-clean:
-	rm -rf nvrm_test rmtrace
+nvdec_info: nvdec_info.c nvrm.c
+	gcc -std=gnu11 -Wall -Wextra nvdec_info.c -o nvdec_info
 
-all: nvrm_test rmtrace
+clean:
+	rm -rf nvrm_test rmtrace nvdec_info
+
+all: nvrm_test rmtrace nvdec_info

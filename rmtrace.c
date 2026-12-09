@@ -14,6 +14,8 @@
  * Environment:
  *   RMTRACE_OUT      output file (default: stderr)
  *   RMTRACE_MAXDUMP  max bytes of any parameter block to dump (default 4096)
+ *   RMTRACE_DEFAULT_PARAMS  bytes to dump for RM_ALLOC/RM_CONTROL params when the
+ *                    call passes paramsSize=0 with a non-NULL pointer (default 256)
  *   RMTRACE_ALL=1    trace 'F'-magic ioctls on ANY fd (used for testing)
  *
  * Struct offsets used here for NVOS64 / NVOS54 / NVOS33 / NVOS46 were read
@@ -33,6 +35,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
@@ -53,6 +56,7 @@ static int (*real_munmap)(void *, size_t);
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static int out_fd = 2;
 static size_t maxdump = 4096;
+static size_t default_params = 256;   /* bytes to dump when paramsSize == 0 but a pointer is given */
 static int trace_all;
 static struct timespec t0;
 static char *fdpath[MAXFD];
@@ -77,6 +81,8 @@ static void init(void)
     if (getenv("RMTRACE_MAXDUMP"))
         maxdump = strtoul(getenv("RMTRACE_MAXDUMP"), NULL, 0);
     trace_all = getenv("RMTRACE_ALL") != NULL;
+    if (getenv("RMTRACE_DEFAULT_PARAMS"))
+        default_params = strtoul(getenv("RMTRACE_DEFAULT_PARAMS"), NULL, 0);
     const char *o = getenv("RMTRACE_OUT");
     if (o && real_open) {
         int fd = real_open(o, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
@@ -208,14 +214,23 @@ static void track_fd(int fd, const char *path)
 
 /* ---- ioctl decoding ----------------------------------------------------- */
 
+/* Fault-tolerant copy from our own address space (partial reads are fine). */
+static size_t safe_read(void *dst, uint64_t src, size_t n)
+{
+    struct iovec l = { dst, n }, r = { (void *)(uintptr_t)src, n };
+    ssize_t g = process_vm_readv(getpid(), &l, 1, &r, 1, 0);
+    return g < 0 ? 0 : (size_t)g;
+}
+
 static int trace_ioctl(int fd, unsigned long req, void *arg)
 {
     unsigned nr = _IOC_NR(req);
     size_t size = _IOC_SIZE(req);
-    uint8_t *pre = NULL, *ppre = NULL;
-    size_t psize = 0;
+    uint8_t *pre = NULL, *ppre = NULL, *ppost = NULL;
+    size_t pgot = 0;
+    uint32_t uspsz = 0;
     uint64_t pptr = 0;
-    int rc, err;
+    int unsized = 0, rc, err;
     unsigned inner_nr = nr;
     size_t inner_size = size;
     uint8_t *payload = arg;
@@ -232,21 +247,33 @@ static int trace_ioctl(int fd, unsigned long req, void *arg)
         if (pre)
             memcpy(pre, payload, inner_size);
     }
-    /* snapshot the secondary parameter block for ALLOC (NVOS64) / CONTROL (NVOS54) */
+    /* secondary parameter block for ALLOC (NVOS64) / CONTROL (NVOS54) */
     if (pre && inner_nr == 0x2b && inner_size >= 48) {
-        pptr = u64(pre, 16); psize = u32(pre, 32);
+        pptr = u64(pre, 16); uspsz = u32(pre, 32);
     } else if (pre && inner_nr == 0x2a && inner_size >= 32) {
-        pptr = u64(pre, 16); psize = u32(pre, 24);
+        pptr = u64(pre, 16); uspsz = u32(pre, 24);
     }
-    if (pptr && psize && psize <= (1u << 20)) {
-        ppre = malloc(psize);
-        if (ppre)
-            memcpy(ppre, (void *)(uintptr_t)pptr, psize);
+    size_t want = uspsz;
+    if (pptr && !want) {              /* RM infers the size from the class: dump a default window */
+        want = default_params;
+        unsized = 1;
+    }
+    if (pptr && want && want <= (1u << 20)) {
+        ppre = malloc(want);
+        if (ppre) {
+            pgot = safe_read(ppre, pptr, want);
+            if (!pgot) { free(ppre); ppre = NULL; }
+        }
     }
 
     errno = 0;
     rc = real_ioctl(fd, req, arg);
     err = errno;
+
+    if (ppre) {
+        ppost = malloc(pgot);
+        if (ppost && safe_read(ppost, pptr, pgot) != pgot) { free(ppost); ppost = NULL; }
+    }
 
     char *buf = NULL; size_t blen = 0;
     FILE *f = rec_begin(&buf, &blen);
@@ -257,22 +284,28 @@ static int trace_ioctl(int fd, unsigned long req, void *arg)
     if (pre && inner_nr == 0x2b && inner_size >= 48) {
         uint32_t cls = u32(pre, 12);
         fprintf(f, "    ALLOC hRoot=0x%x hParent=0x%x hNew(in)=0x%x hNew(out)=0x%x class=0x%04x %s "
-                   "paramsSize=%u flags=0x%x rights=0x%llx status=0x%x\n",
+                   "pAllocParms=0x%llx paramsSize=%u flags=0x%x rights=0x%llx status=0x%x\n",
                 u32(pre, 0), u32(pre, 4), u32(pre, 8), u32(payload, 8), cls, class_name(cls),
-                (unsigned)psize, u32(pre, 36), (unsigned long long)u64(pre, 24), u32(payload, 40));
+                (unsigned long long)pptr, uspsz, u32(pre, 36), (unsigned long long)u64(pre, 24),
+                u32(payload, 40));
         if (ppre) {
-            dump(f, "params in", ppre, psize);
-            if (pptr && memcmp(ppre, (void *)(uintptr_t)pptr, psize) != 0)
-                dump(f, "params out", (void *)(uintptr_t)pptr, psize);
+            char lbl[96];
+            snprintf(lbl, sizeof lbl, unsized ? "params in (paramsSize=0; showing %zu readable bytes)"
+                                              : "params in", pgot);
+            dump(f, lbl, ppre, pgot);
+            if (ppost && memcmp(ppre, ppost, pgot) != 0)
+                dump(f, "params out", ppost, pgot);
         }
     } else if (pre && inner_nr == 0x2a && inner_size >= 32) {
         uint32_t cmd = u32(pre, 8);
-        fprintf(f, "    CONTROL hClient=0x%x hObject=0x%x cmd=0x%08x %s flags=0x%x paramsSize=%u status=0x%x\n",
-                u32(pre, 0), u32(pre, 4), cmd, cmd_name(cmd), u32(pre, 12), (unsigned)psize, u32(payload, 28));
+        fprintf(f, "    CONTROL hClient=0x%x hObject=0x%x cmd=0x%08x %s flags=0x%x "
+                   "params=0x%llx paramsSize=%u status=0x%x\n",
+                u32(pre, 0), u32(pre, 4), cmd, cmd_name(cmd), u32(pre, 12),
+                (unsigned long long)pptr, uspsz, u32(payload, 28));
         if (ppre) {
-            dump(f, "params in", ppre, psize);
-            if (memcmp(ppre, (void *)(uintptr_t)pptr, psize) != 0)
-                dump(f, "params out", (void *)(uintptr_t)pptr, psize);
+            dump(f, unsized ? "params in (paramsSize=0)" : "params in", ppre, pgot);
+            if (ppost && memcmp(ppre, ppost, pgot) != 0)
+                dump(f, "params out", ppost, pgot);
         }
     } else if (pre && inner_nr == 0x4e && inner_size >= 52) {
         fprintf(f, "    MAP_MEMORY hClient=0x%x hDevice=0x%x hMemory=0x%x offset=0x%llx length=0x%llx "
@@ -281,11 +314,15 @@ static int trace_ioctl(int fd, unsigned long req, void *arg)
                 (unsigned long long)u64(pre, 24), u32(pre, 44), (int)u32(pre, 48),
                 (unsigned long long)u64(payload, 32), u32(payload, 40));
     } else if (pre && inner_nr == 0x57 && inner_size >= 60) {
+        /* Layout of NVOS46 here is NOT certain: observed GPU VA output at +48.
+         * Print the fields we trust and always dump the raw payload. */
         fprintf(f, "    MAP_MEMORY_DMA hClient=0x%x hDevice=0x%x hDma=0x%x hMemory=0x%x offset=0x%llx "
-                   "length=0x%llx flags=0x%x flags2=0x%x dmaOffset(in)=0x%llx dmaOffset(out)=0x%llx status=0x%x\n",
+                   "length=0x%llx flags=0x%x\n",
                 u32(pre, 0), u32(pre, 4), u32(pre, 8), u32(pre, 12), (unsigned long long)u64(pre, 16),
-                (unsigned long long)u64(pre, 24), u32(pre, 32), u32(pre, 36),
-                (unsigned long long)u64(pre, 40), (unsigned long long)u64(payload, 40), u32(payload, 48));
+                (unsigned long long)u64(pre, 24), u32(pre, 32));
+        dump(f, "payload in", pre, inner_size);
+        if (payload && memcmp(pre, payload, inner_size) != 0)
+            dump(f, "payload out", payload, inner_size);
     } else if (pre && inner_nr == 0x29 && inner_size >= 16) {
         fprintf(f, "    FREE hRoot=0x%x hParent=0x%x hObject=0x%x status=0x%x\n",
                 u32(pre, 0), u32(pre, 4), u32(pre, 8), u32(payload, 12));
@@ -297,6 +334,7 @@ static int trace_ioctl(int fd, unsigned long req, void *arg)
     rec_end(f, &buf, &blen);
     free(pre);
     free(ppre);
+    free(ppost);
     errno = err;
     return rc;
 }

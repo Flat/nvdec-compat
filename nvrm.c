@@ -1,4 +1,4 @@
-/*
+NV2080_CTRL_CMD_DECODER_START/*
  * nvrm.c - single-file userspace wrappers for the NVIDIA Linux kernel module
  *          escape ioctls ('F' magic) and the Resource Manager (RM) API.
  *
@@ -287,7 +287,15 @@ typedef struct {                                 /* == NVOS46_PARAMETERS (MAP_ME
     uint32_t    flags2;
     uint64_t    dmaOffset NV_A8;                 /* in/out: GPU VA */
     uint32_t    status;
-} nvrm_map_dma_t;                                /* [UNVERIFIED field names; size via with_fd] */
+} nvrm_map_dma_t;
+/*
+ * WARNING - this layout is WRONG past offset 36. In the vdpauinfo trace of
+ * libvdpau_nvidia.so 615.78.08 the GPU VA assigned by MAP_MEMORY_DMA comes back at
+ * payload offset +48 (0x20000000, 0x20001000, ...), not at +40 where dmaOffset is
+ * declared here, and the 64-byte ioctl may be NVOS46 itself rather than NVOS46+fd.
+ * Re-run the updated rmtrace (it now dumps the raw 64 bytes) or diff against your
+ * vendored nvos.h before using nvrm_map_memory_dma() or nvrm_unmap_memory_dma().
+ */
 
 typedef struct {                                 /* == nv_ioctl_nvos46_parameters_with_fd */
     nvrm_map_dma_t params;
@@ -341,7 +349,6 @@ typedef struct {                                 /* == NVOS56_PARAMETERS */
 /* ------------------------------------------------------------------------ */
 
 #define NV01_ROOT                    0x0000u
-#define NV01_ROOT_CLIENT             0x0041u
 #define NV01_DEVICE_0                0x0080u     /* [BIN-adjacent] */
 #define NV20_SUBDEVICE_0             0x2080u     /* [BIN] hClass at 0x5dfe8 */
 #define NV01_EVENT_OS_EVENT          0x0079u
@@ -549,9 +556,14 @@ int nvrm_register_fd(int gpu_fd, int ctl_fd)
     return nvrm_ioctl(gpu_fd, NV_ESC_REGISTER_FD, &a, sizeof(a));
 }
 
-int nvrm_attach_gpus_to_fd(int fd, const uint32_t *gpu_ids, uint32_t count)
+int nvrm_attach_gpus_to_fd(int fd, const uint32_t *gpu_ids, unsigned count)
 {
-    return nvrm_ioctl(fd, NV_ESC_ATTACH_GPUS_TO_FD, (void*) gpu_ids, count * sizeof(uint32_t));
+    nvrm_attach_gpus_t a;
+    if (count > NVRM_MAX_DEVICES)
+        return -EINVAL;
+    memset(&a, 0, sizeof(a));
+    memcpy(a.gpu_ids, gpu_ids, count * sizeof(uint32_t));
+    return nvrm_ioctl(fd, NV_ESC_ATTACH_GPUS_TO_FD, &a, sizeof(a));
 }
 
 int nvrm_status_code(int fd, uint32_t domain, uint8_t bus, uint8_t slot, uint32_t *status)
@@ -665,20 +677,20 @@ int nvrm_export_dmabuf_one(int ctl_fd, nvrm_handle hClient, nvrm_handle hMemory,
 
 /* Generic NV_ESC_RM_ALLOC (NVOS64). *hNew is in/out: pass the handle you choose. */
 int nvrm_alloc(int ctl_fd, nvrm_handle hRoot, nvrm_handle hParent, nvrm_handle *hNew,
-               uint32_t hClass, void *params, uint32_t paramsSize) {
-    nvrm_alloc64_t a = {0};
+               uint32_t hClass, void *params, uint32_t paramsSize)
+{
+    nvrm_alloc64_t a;
+    int rc;
+    memset(&a, 0, sizeof(a));
     a.hRoot = hRoot;
     a.hObjectParent = hParent;
     a.hObjectNew = *hNew;
     a.hClass = hClass;
-    a.pRightsRequested = 0;
     a.pAllocParms = NVRM_P64(params);
     a.paramsSize = paramsSize;
-    int rc = nvrm_ioctl(ctl_fd, NV_ESC_RM_ALLOC, &a, sizeof(a));
-    if (rc) {
-        printf("nvrm_alloc failed: %d\n", rc);
+    rc = nvrm_ioctl(ctl_fd, NV_ESC_RM_ALLOC, &a, sizeof(a));
+    if (rc)
         return rc;
-    }
     *hNew = a.hObjectNew;
     return (int)a.status;
 }
@@ -686,20 +698,31 @@ int nvrm_alloc(int ctl_fd, nvrm_handle hRoot, nvrm_handle hParent, nvrm_handle *
 /* Root client (NV01_ROOT, hClass 0) like the library [BIN 0x5afb0]; RM returns the handle. */
 int nvrm_alloc_root(int ctl_fd, nvrm_handle *hClient)
 {
-    return nvrm_alloc(ctl_fd, 0, 0, hClient, NV01_ROOT, nullptr, 0);
+    nvrm_alloc64_t a;
+    int rc;
+    memset(&a, 0, sizeof(a));
+    a.hClass = NV01_ROOT;
+    rc = nvrm_ioctl(ctl_fd, NV_ESC_RM_ALLOC, &a, sizeof(a));
+    if (rc)
+        return rc;
+    *hClient = a.hObjectNew;
+    return (int)a.status;
 }
 
-int nvrm_alloc_device(int ctl_fd, nvrm_handle hClient, nvrm_handle* hDevice, uint32_t deviceId)
+int nvrm_alloc_device(int ctl_fd, nvrm_handle hClient, nvrm_handle hDevice, uint32_t deviceId)
 {
-    nvrm_nv0080_alloc_t p = { .deviceId = deviceId };
-    return nvrm_alloc(ctl_fd, hClient, hClient, hDevice, NV01_DEVICE_0, &p, sizeof(p));
+    nvrm_nv0080_alloc_t p;
+    memset(&p, 0, sizeof(p));
+    p.deviceId = deviceId;
+    p.hClientShare = 0;              /* 0 = do not share a VA space with another client */
+    return nvrm_alloc(ctl_fd, hClient, hClient, &hDevice, NV01_DEVICE_0, &p, sizeof(p));
 }
 
 int nvrm_alloc_subdevice(int ctl_fd, nvrm_handle hClient, nvrm_handle hDevice,
-                         nvrm_handle* hSubdevice, uint32_t subDeviceId)
+                         nvrm_handle hSubdevice, uint32_t subDeviceId)
 {
     nvrm_nv2080_alloc_t p = { .subDeviceId = subDeviceId };
-    return nvrm_alloc(ctl_fd, hClient, hDevice, hSubdevice, NV20_SUBDEVICE_0, &p, sizeof(p));
+    return nvrm_alloc(ctl_fd, hClient, hDevice, &hSubdevice, NV20_SUBDEVICE_0, &p, sizeof(p));
 }
 
 int nvrm_control(int ctl_fd, nvrm_handle hClient, nvrm_handle hObject,
@@ -776,7 +799,7 @@ int nvrm_get_classlist(int ctl_fd, nvrm_handle hClient, nvrm_handle hDevice,
     rc = nvrm_control(ctl_fd, hClient, hDevice, NV0080_CTRL_CMD_GPU_GET_CLASSLIST, &v1, sizeof(v1));
     *v1_rc = rc;
     if (rc == 0 && v1.numClasses > 0) {
-        uint32_t *tmp = (u_int32_t*) calloc(v1.numClasses, sizeof(uint32_t));
+        uint32_t *tmp = calloc(v1.numClasses, sizeof(uint32_t));
         if (!tmp)
             return -ENOMEM;
         v1.classList = NVRM_P64(tmp);
@@ -938,18 +961,15 @@ int nvrm_get_event_data(int ctl_fd, nvrm_unix_event_t *ev, uint32_t *more_events
 /* ------------------------------------------------------------------------ */
 /* Optional self test: needs an NVIDIA GPU + driver                         */
 /* ------------------------------------------------------------------------ */
-//#ifdef NVRM_SELFTEST
+#ifdef NVRM_SELFTEST
 int main(void)
 {
     nvrm_card_info_t cards[NVRM_MAX_DEVICES];
-    nvrm_handle hClient = 0, hDevice = 0, hSub = 0;
+    nvrm_handle hClient = 0, hDevice = 0xde000001, hSub = 0xde000002;
     char ver[64];
     int ctl, rc, first = -1;
     uint32_t ids[NVRM_MAX_DEVICES];
     unsigned nids = 0;
-
-    //this device needs to be opened as the allocating NV01_DEVICE_0 checks to make sure it's open
-    int gpu_fd = open("/dev/nvidia0", O_RDWR);
 
     ctl = nvrm_open_ctl();
     if (ctl < 0) { fprintf(stderr, "open ctl: %s\n", strerror(-ctl)); return 1; }
@@ -973,13 +993,12 @@ int main(void)
     }
     if (first < 0) return 1;
 
-    rc = nvrm_alloc_root(ctl, &hClient);
-    printf("alloc_root: %d (h=0x%x)\n", rc, hClient);
     printf("attach_gpus: %d\n", nvrm_attach_gpus_to_fd(ctl, ids, nids));
-    rc = nvrm_alloc_device(ctl, hClient, &hDevice, (uint32_t)first);
-    printf("alloc_device: %d (h=0x%x)\n", rc, hDevice);
-    rc = nvrm_alloc_subdevice(ctl, hClient, hDevice, &hSub, 0);
-    printf("alloc_subdevice: %d (h=0x%x)\n", rc, hSub);
+    rc = nvrm_alloc_root(ctl, &hClient);          printf("alloc_root: %d (h=0x%x)\n", rc, hClient);
+    rc = nvrm_alloc_device(ctl, hClient, hDevice, (uint32_t)first);
+    printf("alloc_device: %d\n", rc);
+    rc = nvrm_alloc_subdevice(ctl, hClient, hDevice, hSub, 0);
+    printf("alloc_subdevice: %d\n", rc);
 
     {
         uint32_t list[NVRM_CLASSLIST_V2_MAX];
@@ -1012,4 +1031,4 @@ int main(void)
     close(ctl);
     return 0;
 }
-//#endif
+#endif
