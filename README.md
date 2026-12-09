@@ -4,14 +4,38 @@
 
 This document describes the NVIDIA VDPAU decoder API at the kernel driver level, bypassing the standard `libvdpau` library. All information has been reverse-engineered from `libvdpau_nvidia.so` version 615.78.08 running on NVIDIA GeForce RTX 5070.
 
-The existing implementations are:
-- [`nvrm.c`](nvrm.c) - Core Resource Manager (RM) API wrapper (934 lines)
-- [`nvdec_info.c`](nvdec_info.c) - Decoder capability queries (202 lines)
+## Files in This Project
 
+```
+vaapi-nvidia-driver/
+├── libvdpau_nvidia.so        # NVIDIA's VDPAU implementation
+├── libvdpau_nvidia.so.asm    # objdump disassembly of library
+├── nvidia-vaapi-driver/      # Reference: An open source VA-API implementation that uses NVDEC to decode video. Includes some direct driver system.
+├── vdpau-va-driver-vp9/      # Reference: An open source VA-API implementation that uses VDPAU to decode video. This project is no longer usable on modern systems due to the lack of DMA-BUF support.
+├── open-gpu-kernel-modules/  # Reference: The NVIDIA open source driver source code.
+├── samples/                  # Reference: A set of video files in various codecs.
+├── nvrm.c                    # Wrapper for Core RM API
+├── nvdec_info.c              # Sample vdpauinfo implementation using nvrm.
+├── rmtrace.c                 # LD_PRELOAD library for tracing various system calls (like ioctls)
+├── Makefile                  # Build config
+└── README.md                 # This documentation
+
+```
 Build with:
 ```bash
 gcc -std=gnu11 -Wall -Wextra nvdec_info.c -o nvdec_info
 gcc -std=gnu23 -Wall -Wextra -DNVRM_SELFTEST nvrm.c -o nvrm_test
+gcc -shared -fPIC -O1 -Wall -Wextra -o rmtrace.so rmtrace.c -ldl
+```
+### rmtrace.so
+
+A LD_PRELOAD library that produces traces. Can be run as follows:
+```
+RMTRACE_OUT=trace.log LD_PRELOAD=$PWD/rmtrace.so vdpauinfo
+```
+Can also be used to trace video decoding using:
+```
+RMTRACE_OUT=decode.log LD_PRELOAD=$PWD/rmtrace.so mpv --hwdec=vdpau-copy --vo=null --frames=5 <video file>
 ```
 
 ---

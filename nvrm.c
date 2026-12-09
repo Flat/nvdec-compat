@@ -1,4 +1,4 @@
-NV2080_CTRL_CMD_DECODER_START/*
+/*
  * nvrm.c - single-file userspace wrappers for the NVIDIA Linux kernel module
  *          escape ioctls ('F' magic) and the Resource Manager (RM) API.
  *
@@ -276,31 +276,23 @@ typedef struct {                                 /* == NVOS34_PARAMETERS (UNMAP_
     uint32_t    flags;
 } nvrm_unmap_memory_t;
 
-typedef struct {                                 /* == NVOS46_PARAMETERS (MAP_MEMORY_DMA) */
-    nvrm_handle hClient;
-    nvrm_handle hDevice;
-    nvrm_handle hDma;                            /* virtual-memory object */
-    nvrm_handle hMemory;                         /* physical-memory object */
-    uint64_t    offset NV_A8;
-    uint64_t    length NV_A8;
-    uint32_t    flags;
-    uint32_t    flags2;
-    uint64_t    dmaOffset NV_A8;                 /* in/out: GPU VA */
-    uint32_t    status;
+typedef struct {                                 /* == NVOS46_PARAMETERS (MAP_MEMORY_DMA), 64 bytes */
+    nvrm_handle hClient;                         /* +0x00 [OBS] */
+    nvrm_handle hDevice;                         /* +0x04 device, or subdevice for some maps */
+    nvrm_handle hDma;                            /* +0x08 virtual-memory object (VA space) */
+    nvrm_handle hMemory;                         /* +0x0c physical-memory object */
+    uint64_t    offset NV_A8;                    /* +0x10 */
+    uint64_t    length NV_A8;                    /* +0x18 */
+    uint32_t    flags;                           /* +0x20 seen: 0, 0x10, 0x110, 0x80000100, 0x80000110 */
+    uint32_t    flags2;                          /* +0x24 always 0 in the trace */
+    uint64_t    aux NV_A8;                       /* +0x28 always 0 in the trace */
+    uint64_t    dmaOffset NV_A8;                 /* +0x30 OUT: assigned GPU VA (input 0) */
+    uint32_t    status;                          /* +0x38 position assumed; rc already reports failure */
+    uint32_t    pad;                             /* +0x3c */
 } nvrm_map_dma_t;
-/*
- * WARNING - this layout is WRONG past offset 36. In the vdpauinfo trace of
- * libvdpau_nvidia.so 615.78.08 the GPU VA assigned by MAP_MEMORY_DMA comes back at
- * payload offset +48 (0x20000000, 0x20001000, ...), not at +40 where dmaOffset is
- * declared here, and the 64-byte ioctl may be NVOS46 itself rather than NVOS46+fd.
- * Re-run the updated rmtrace (it now dumps the raw 64 bytes) or diff against your
- * vendored nvos.h before using nvrm_map_memory_dma() or nvrm_unmap_memory_dma().
- */
-
-typedef struct {                                 /* == nv_ioctl_nvos46_parameters_with_fd */
-    nvrm_map_dma_t params;
-    int32_t fd;
-} nvrm_map_dma_fd_t;
+/* Layout confirmed from raw payload dumps in a decode trace of libvdpau_nvidia.so
+ * 615.78.08 (VA outputs 0x120000000, 0x120001000, ... appear at +0x30). The 64-byte
+ * ioctl is this struct itself, not NVOS46+fd. Field names after +0x1f are guesses. */
 
 typedef struct {                                 /* == NVOS47_PARAMETERS (UNMAP_MEMORY_DMA) */
     nvrm_handle hClient;
@@ -311,7 +303,8 @@ typedef struct {                                 /* == NVOS47_PARAMETERS (UNMAP_
     uint64_t    dmaOffset NV_A8;
     uint64_t    size      NV_A8;
     uint32_t    status;
-} nvrm_unmap_dma_t;                              /* [UNVERIFIED field names; size 48 BIN] */
+} nvrm_unmap_dma_t;   /* layout confirmed from raw dumps in a decode trace: hMemory is 0, flags at +0x10,
+                       * GPU VA at +0x18, size at +0x20 (0 in the trace), status at +0x28 */
 
 typedef struct {                                 /* == NVOS41_PARAMETERS (GET_EVENT_DATA) */
     nvrm_p64 pEvent NV_A8;                       /* -> nvrm_unix_event_t */
@@ -433,7 +426,9 @@ NVRM_ASSERT_REQ(NV_ESC_RM_DUP_OBJECT,       nvrm_dup_t,              0xc01c4634u
 NVRM_ASSERT_REQ(NV_ESC_RM_MAP_MEMORY,       nvrm_map_memory_fd_t,    0xc038464eu);
 NVRM_ASSERT_REQ(NV_ESC_RM_UNMAP_MEMORY,     nvrm_unmap_memory_t,     0xc020464fu);
 NVRM_ASSERT_REQ(NV_ESC_RM_GET_EVENT_DATA,   nvrm_get_event_t,        0xc0104652u);
-NVRM_ASSERT_REQ(NV_ESC_RM_MAP_MEMORY_DMA,   nvrm_map_dma_fd_t,       0xc0404657u);
+NVRM_ASSERT_REQ(NV_ESC_RM_MAP_MEMORY_DMA,   nvrm_map_dma_t,          0xc0404657u);
+_Static_assert(offsetof(nvrm_map_dma_t, dmaOffset) == 0x30, "MAP_DMA VA @+0x30 [BIN trace]");
+_Static_assert(offsetof(nvrm_map_dma_t, flags)     == 0x20, "MAP_DMA flags @+0x20 [BIN trace]");
 NVRM_ASSERT_REQ(NV_ESC_RM_UNMAP_MEMORY_DMA, nvrm_unmap_dma_t,        0xc0304658u);
 NVRM_ASSERT_REQ(NV_ESC_RM_UPDATE_DEVICE_MAPPING_INFO, nvrm_update_mapping_t, 0xc028465eu);
 
@@ -709,20 +704,20 @@ int nvrm_alloc_root(int ctl_fd, nvrm_handle *hClient)
     return (int)a.status;
 }
 
-int nvrm_alloc_device(int ctl_fd, nvrm_handle hClient, nvrm_handle hDevice, uint32_t deviceId)
+int nvrm_alloc_device(int ctl_fd, nvrm_handle hClient, nvrm_handle* hDevice, uint32_t deviceId)
 {
     nvrm_nv0080_alloc_t p;
     memset(&p, 0, sizeof(p));
     p.deviceId = deviceId;
     p.hClientShare = 0;              /* 0 = do not share a VA space with another client */
-    return nvrm_alloc(ctl_fd, hClient, hClient, &hDevice, NV01_DEVICE_0, &p, sizeof(p));
+    return nvrm_alloc(ctl_fd, hClient, hClient, hDevice, NV01_DEVICE_0, &p, sizeof(p));
 }
 
 int nvrm_alloc_subdevice(int ctl_fd, nvrm_handle hClient, nvrm_handle hDevice,
-                         nvrm_handle hSubdevice, uint32_t subDeviceId)
+                         nvrm_handle* hSubdevice, uint32_t subDeviceId)
 {
     nvrm_nv2080_alloc_t p = { .subDeviceId = subDeviceId };
-    return nvrm_alloc(ctl_fd, hClient, hDevice, &hSubdevice, NV20_SUBDEVICE_0, &p, sizeof(p));
+    return nvrm_alloc(ctl_fd, hClient, hDevice, hSubdevice, NV20_SUBDEVICE_0, &p, sizeof(p));
 }
 
 int nvrm_control(int ctl_fd, nvrm_handle hClient, nvrm_handle hObject,
@@ -902,30 +897,156 @@ int nvrm_unmap_memory_cpu(int ctl_fd, nvrm_handle hClient, nvrm_handle hDevice,
     return rc ? rc : (int)u.status;
 }
 
+/* ---- Memory helpers: protocol observed in a decode trace ------------------ */
+
+/* Control 0xd01 on the client, called before every CPU map: {hObject, 0, kind}.
+ * kind 1 -> map through a fresh /dev/nvidiactl fd, kind 2 -> through /dev/nvidiaN.
+ * [inferred from the trace; the command's real name is unknown to me] */
+#define NVRM_CTRL_MAP_FD_KIND 0x00000d01u
+typedef struct { uint32_t hObject; uint32_t pad; uint32_t kind; } nvrm_map_kind_t;
+_Static_assert(sizeof(nvrm_map_kind_t) == 12, "map kind params [BIN trace: paramsSize=12]");
+
+int nvrm_map_fd_kind(int ctl_fd, nvrm_handle hClient, nvrm_handle hMemory, uint32_t *kind)
+{
+    nvrm_map_kind_t p = { hMemory, 0, 0 };
+    int rc = nvrm_control(ctl_fd, hClient, hClient, NVRM_CTRL_MAP_FD_KIND, &p, sizeof(p));
+    if (!rc)
+        *kind = p.kind;
+    return rc;
+}
+
+/* CPU-map an RM memory object, choosing the fd the way the library does. */
+int nvrm_map_cpu(int ctl_fd, int gpu_minor, nvrm_handle hClient, nvrm_handle hDevice,
+                 nvrm_handle hMemory, uint64_t length, nvrm_cpu_map_t *out)
+{
+    uint32_t kind = 0;
+    int rc = nvrm_map_fd_kind(ctl_fd, hClient, hMemory, &kind);
+    if (rc)
+        return rc;
+    return nvrm_map_memory_cpu(ctl_fd, kind == 2 ? gpu_minor : -1, hClient, hDevice,
+                               hMemory, 0, length, 0, out);
+}
+
+/*
+ * System memory (class 0x3e) through the legacy NVOS02 call, exactly as traced:
+ *   1. open a fresh /dev/nvidiactl fd
+ *   2. NV_ESC_RM_ALLOC_MEMORY issued on the registered per-GPU fd, passing the fresh fd
+ *   3. mmap(NULL, size, RW, MAP_SHARED, fresh_fd, 0)   -> the CPU mapping
+ *   4. close(fresh_fd)
+ * flags seen: 0x5010 (error notifier), 0x2010 (push buffer), 0x1010 (semaphores).
+ */
+int nvrm_sysmem_alloc(int gpu_fd, nvrm_handle hClient, nvrm_handle hDevice, nvrm_handle hMem,
+                      uint64_t size, uint32_t flags, nvrm_cpu_map_t *cpu)
+{
+    nvrm_alloc_memory_t p;
+    long pg = sysconf(_SC_PAGESIZE);
+    size_t maplen = (size_t)((size + pg - 1) & ~(uint64_t)(pg - 1));
+    void *base;
+    int fd, rc;
+
+    fd = open("/dev/nvidiactl", O_RDWR | O_CLOEXEC);
+    if (fd < 0)
+        return -errno;
+    memset(&p, 0, sizeof(p));
+    p.hRoot = hClient;
+    p.hObjectParent = hDevice;
+    p.hObjectNew = hMem;
+    p.hClass = 0x3e;
+    p.flags = flags;
+    p.limit = size - 1;
+    rc = nvrm_alloc_memory_legacy(gpu_fd, &p, fd);
+    if (rc) {
+        close(fd);
+        return rc;
+    }
+    base = mmap(NULL, maplen, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    rc = base == MAP_FAILED ? -errno : 0;
+    close(fd);
+    if (rc)
+        return rc;
+    cpu->ptr = cpu->base = base;
+    cpu->maplen = maplen;
+    cpu->cookie = 0;
+    return 0;
+}
+
+/*
+ * RM_ALLOC of a memory/virtual-memory class (0x40 local user, 0x50a0 virtual) with an
+ * NV_MEMORY_ALLOCATION_PARAMS block. Only fields observed in the trace are written;
+ * offsets: owner +0x00, type +0x04, flags +0x08, attr +0x18, size +0x40,
+ * alignment +0x48; outputs offset +0x50 (GPU VA for virtual classes), size +0x40.
+ * paramsSize is passed as 0, as the library does (RM infers it from the class).
+ */
+static void nvrm_put32(uint8_t *b, size_t off, uint32_t v) { memcpy(b + off, &v, 4); }
+static void nvrm_put64(uint8_t *b, size_t off, uint64_t v) { memcpy(b + off, &v, 8); }
+static uint32_t nvrm_get32(const uint8_t *b, size_t off) __attribute__((unused));
+static uint32_t nvrm_get32(const uint8_t *b, size_t off) { uint32_t v; memcpy(&v, b + off, 4); return v; }
+static uint64_t nvrm_get64(const uint8_t *b, size_t off) { uint64_t v; memcpy(&v, b + off, 8); return v; }
+
+int nvrm_alloc_memory_params(int ctl_fd, nvrm_handle hClient, nvrm_handle hParent, nvrm_handle hNew,
+                             uint32_t hClass, uint32_t owner, uint32_t type, uint32_t flags,
+                             uint32_t attr, uint64_t size, uint64_t alignment,
+                             uint64_t *out_offset, uint64_t *out_size)
+{
+    uint8_t buf[0x100];
+    int rc;
+    memset(buf, 0, sizeof(buf));
+    nvrm_put32(buf, 0x00, owner);
+    nvrm_put32(buf, 0x04, type);
+    nvrm_put32(buf, 0x08, flags);
+    nvrm_put32(buf, 0x18, attr);
+    nvrm_put64(buf, 0x40, size);
+    nvrm_put64(buf, 0x48, alignment);
+    rc = nvrm_alloc(ctl_fd, hClient, hParent, &hNew, hClass, buf, 0);
+    if (rc)
+        return rc;
+    if (out_offset) *out_offset = nvrm_get64(buf, 0x50);
+    if (out_size)   *out_size   = nvrm_get64(buf, 0x40);
+    return 0;
+}
+
+/* Class 0x0002 context-DMA object over a memory object: 32-byte params
+ * {hSubDevice, flags, hMemory, pad, offset, limit}; the library passes flags 0x20100000. */
+int nvrm_alloc_ctxdma(int ctl_fd, nvrm_handle hClient, nvrm_handle hParent, nvrm_handle hNew,
+                      nvrm_handle hMemory, uint32_t flags, uint64_t offset, uint64_t limit)
+{
+    uint8_t buf[0x40];
+    memset(buf, 0, sizeof(buf));
+    nvrm_put32(buf, 0x04, flags);
+    nvrm_put32(buf, 0x08, hMemory);
+    nvrm_put64(buf, 0x10, offset);
+    nvrm_put64(buf, 0x18, limit);
+    return nvrm_alloc(ctl_fd, hClient, hParent, &hNew, 0x0002, buf, 0);
+}
+
 /* ---- GPU virtual address mapping ---------------------------------------- */
 
-/* Map hMemory into the virtual-memory object hDma; *gpu_va is in/out. */
+/*
+ * Map hMemory into the virtual-memory object hDma. The GPU VA is chosen by RM
+ * and returned in *gpu_va (input ignored). hDevice is the device handle for most
+ * maps; the library uses the subdevice handle for fence memory (flags 0x110).
+ */
 int nvrm_map_memory_dma(int ctl_fd, nvrm_handle hClient, nvrm_handle hDevice, nvrm_handle hDma,
                         nvrm_handle hMemory, uint64_t offset, uint64_t length,
                         uint32_t flags, uint64_t *gpu_va)
 {
-    nvrm_map_dma_fd_t m;
+    nvrm_map_dma_t m;
     int rc;
     memset(&m, 0, sizeof(m));
-    m.params.hClient = hClient;
-    m.params.hDevice = hDevice;
-    m.params.hDma = hDma;
-    m.params.hMemory = hMemory;
-    m.params.offset = offset;
-    m.params.length = length;
-    m.params.flags = flags;
-    m.params.dmaOffset = *gpu_va;
-    m.fd = -1;
+    m.hClient = hClient;
+    m.hDevice = hDevice;
+    m.hDma = hDma;
+    m.hMemory = hMemory;
+    m.offset = offset;
+    m.length = length;
+    m.flags = flags;
     rc = nvrm_ioctl(ctl_fd, NV_ESC_RM_MAP_MEMORY_DMA, &m, sizeof(m));
     if (rc)
         return rc;
-    *gpu_va = m.params.dmaOffset;
-    return (int)m.params.status;
+    if (m.status)
+        return (int)m.status;
+    *gpu_va = m.dmaOffset;
+    return 0;
 }
 
 int nvrm_unmap_memory_dma(int ctl_fd, nvrm_handle hClient, nvrm_handle hDevice, nvrm_handle hDma,
