@@ -51,3 +51,8 @@
 /samples/compat/*.setup
 
 /build/
+/.idea/inspectionProfiles/Project_Default.xml
+/.idea/.gitignore
+/.idea/editor.xml
+/.idea/misc.xml
+/.idea/vcs.xml
