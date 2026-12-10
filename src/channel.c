@@ -1,0 +1,258 @@
+#include "channel.h"
+
+#include <errno.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <alloc/alloc_channel.h>
+#include <class/cl0002.h>
+#include <class/cl0040.h>
+#include <class/cl0070.h>
+#include <class/cl2080.h>
+#include <class/cl50a0.h>
+#include <class/clc361.h>
+#include <class/clc661.h>
+#include <class/clcfb0.h>
+#include <ctrl/ctrl0080/ctrl0080dma.h>
+#include <ctrl/ctrl906f.h>
+#include <ctrl/ctrla06f/ctrla06fgpfifo.h>
+#include <ctrl/ctrlc36f.h>
+
+enum { H_VA = 2, H_USERMODE = 8, H_ERRMEM = 0x3f, H_ERRCTX, H_PBMEM, H_PBVIRT,
+       H_USERD, H_CHAN, H_FENCEMEM, H_NVDEC = 0x63 };
+enum { ERROR_NOTIFIER_BYTES = 0xb0, PUSHBUFFER_BYTES = 0x10000,
+       PUSHBUFFER_VIRTUAL_BYTES = 0x1500, USERD_BYTES = 0x200, FENCE_BYTES = 0x1000,
+       WORK_SUBMIT_NOTIF_INDEX = 3, PB_RING_OFF = 0x1000, PB_CMD_OFF = 0x2000,
+       RING_ENTRIES = 64 };
+
+_Static_assert(sizeof(NV_CHANNEL_ALLOC_PARAMS) == 0x178 &&
+               offsetof(NV_CHANNEL_ALLOC_PARAMS, engineType) == 0x88, "channel ABI");
+_Static_assert(sizeof(NV_MEMORY_ALLOCATION_PARAMS) == 0x80 &&
+               offsetof(NV_MEMORY_ALLOCATION_PARAMS, numaNode) == 0x78, "memory allocation ABI");
+_Static_assert(sizeof(NV_NVDEC_ALLOCATION_PARAMETERS) == 12, "NVDEC allocation ABI");
+_Static_assert(PB_CMD_OFF + RING_ENTRIES * PB_SLOT_BYTES <= PUSHBUFFER_BYTES, "command slots");
+
+static void store_fence(void)
+{
+    __asm__ volatile("sfence" ::: "memory");
+}
+
+static int wait_value(const volatile uint32_t *ptr, uint32_t expected)
+{
+    const struct timespec interval = { .tv_nsec = 1000000 };
+    for (unsigned i = 0; i < 2000; ++i) {
+        if (*ptr == expected)
+            return 0;
+        nanosleep(&interval, NULL);
+    }
+    return -ETIMEDOUT;
+}
+
+int channel_submit(struct channel *c, const uint32_t *words, size_t count)
+{
+    if (!count || count > PB_SLOT_BYTES / sizeof(*words))
+        return -EINVAL;
+    unsigned next = (c->put + 1) % RING_ENTRIES;
+    volatile Nvca6fControl *userd = c->userd.ptr;
+    /* The suite keeps at most a setup packet and one fenced picture in flight.
+     * USERD +0x88 is reserved on CA6F and reads zero on the tested channel. */
+    size_t offset = PB_CMD_OFF + c->put * PB_SLOT_BYTES;
+    uint64_t va = c->pb_va + offset;
+    if (va >> 40)
+        return -EOVERFLOW;
+    memcpy((char *)c->pb.ptr + offset, words, count * sizeof(*words));
+    uint32_t *ring = (uint32_t *)((char *)c->pb.ptr + PB_RING_OFF);
+    ring[c->put * 2] = (uint32_t)va & ~3u;
+    ring[c->put * 2 + 1] = (uint32_t)(va >> 32) | ((uint32_t)count << 10);
+    store_fence();
+    userd->GPPut = next;
+    store_fence();
+    ((volatile uint32_t *)c->usermode.ptr)[NVC361_NOTIFY_CHANNEL_PENDING / 4] = c->token;
+    c->put = next;
+    return 0;
+}
+
+int channel_wait(const struct channel *c, size_t offset, uint32_t value)
+{
+    return wait_value((const volatile uint32_t *)((const char *)c->fence.ptr + offset), value);
+}
+
+#define CHECK(expr, label) do { c->step = (label); int rc = (expr); if (rc) return rc; } while (0)
+
+int channel_open(struct channel *c, const struct rm_device *rm, NvU32 engine)
+{
+    *c = (struct channel){ .rm = rm };
+    NvHandle hClient = rm->client, hDev = rm->device, hSub = rm->subdevice;
+    NvHandle hVA = H_VA, h;
+    int minor = rm->card.minor_number;
+    uint64_t ring_va;
+    /* ---- 2. VA space and usermode (doorbell) ---- */
+    NV_MEMORY_VIRTUAL_ALLOCATION_PARAMS va_space = {0};
+    CHECK(rm_alloc(rm->ctl, hClient, hDev, &hVA, NV01_MEMORY_VIRTUAL, &va_space, 0),
+          "alloc NV01_MEMORY_VIRTUAL");
+    NV_HOPPER_USERMODE_A_PARAMS usermode = { .bBar1Mapping = NV_TRUE };
+    h = H_USERMODE;
+    CHECK(rm_alloc(rm->ctl, hClient, hSub, &h, HOPPER_USERMODE_A, &usermode, 0), "alloc usermode");
+    CHECK(rm_map_cpu(rm->ctl, minor, hClient, hSub, H_USERMODE, NVC361_NV_USERMODE__SIZE,
+                       &c->usermode), "map usermode");
+
+    /* ---- 3. error notifier: sysmem + VA map + ctx-dma ---- */
+    CHECK(rm_sysmem_alloc(rm->gpu_fd, hClient, hDev, H_ERRMEM, ERROR_NOTIFIER_BYTES,
+                           SYS_NONCONTIGUOUS | DRF_DEF(OS02, _FLAGS, _COHERENCY, _WRITE_BACK),
+                           &c->errnote), "alloc error notifier");
+    CHECK(rm_map_memory_dma(rm->ctl, hClient, hDev, hVA, H_ERRMEM, 0, ERROR_NOTIFIER_BYTES,
+                             DMA_COHERENT, &c->err_va), "map error notifier");
+    NV_CONTEXT_DMA_ALLOCATION_PARAMS error_dma = {
+        .flags = DRF_DEF(OS03, _FLAGS, _TYPE, _NOTIFIER) |
+                 DRF_DEF(OS03, _FLAGS, _HASH_TABLE, _DISABLE),
+        .hMemory = H_ERRMEM,
+        .limit = ERROR_NOTIFIER_BYTES - 1,
+    };
+    h = H_ERRCTX;
+    CHECK(rm_alloc(rm->ctl, hClient, hDev, &h, NV01_CONTEXT_DMA_FROM_MEMORY, &error_dma, 0),
+          "alloc ctx-dma");
+
+    /* ---- 4. push buffer: NV50 virtual range + 64 KiB sysmem mapped into it ---- */
+    NV_MEMORY_ALLOCATION_PARAMS pb_virtual = {
+        .owner = 0x70757368u, /* 'push' owner tag from the trace. */
+        .type = NVOS32_TYPE_DMA,
+        .flags = NVOS32_ALLOC_FLAGS_VIRTUAL |
+                 NVOS32_ALLOC_FLAGS_MEMORY_HANDLE_PROVIDED |
+                 NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE,
+        .size = PUSHBUFFER_VIRTUAL_BYTES,
+        .alignment = 0x2000,
+    };
+    h = H_PBVIRT;
+    CHECK(rm_alloc(rm->ctl, hClient, hDev, &h, NV50_MEMORY_VIRTUAL, &pb_virtual, 0),
+          "alloc push-buffer virtual range");
+    CHECK(rm_sysmem_alloc(rm->gpu_fd, hClient, hDev, H_PBMEM, PUSHBUFFER_BYTES,
+                           SYS_NONCONTIGUOUS | DRF_DEF(OS02, _FLAGS, _COHERENCY, _WRITE_COMBINE),
+                           &c->pb), "alloc push-buffer sysmem");
+    CHECK(rm_map_memory_dma(rm->ctl, hClient, hDev, H_PBVIRT, H_PBMEM, 0,
+                             PUSHBUFFER_BYTES, 0, &c->pb_va), "map push buffer");
+    ring_va = c->pb_va + PB_RING_OFF;
+    memset(c->pb.ptr, 0, PUSHBUFFER_BYTES);
+
+    /* ---- 5. USERD ---- */
+    NV_MEMORY_ALLOCATION_PARAMS userd = {
+        .owner = hClient,
+        .type = NVOS32_TYPE_DMA,
+        .flags = NVOS32_ALLOC_FLAGS_PERSISTENT_VIDMEM | NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE,
+        .attr = DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _4KB),
+        .size = USERD_BYTES,
+        .alignment = USERD_BYTES,
+    };
+    h = H_USERD;
+    CHECK(rm_alloc(rm->ctl, hClient, hDev, &h, NV01_MEMORY_LOCAL_USER, &userd, 0), "alloc USERD");
+    CHECK(rm_map_cpu(rm->ctl, minor, hClient, hSub, H_USERD, USERD_BYTES, &c->userd), "map USERD");
+
+    /* ---- 6. the channel ---- */
+    NV_CHANNEL_ALLOC_PARAMS channel = {
+        .hObjectError = H_ERRCTX,
+        .hObjectBuffer = hVA, /* Keep the legacy field as observed in the trace. */
+        .gpFifoOffset = ring_va,
+        .gpFifoEntries = RING_ENTRIES,
+        .hUserdMemory = {H_USERD},
+        .engineType = engine,
+    };
+    h = H_CHAN;
+    CHECK(rm_alloc(rm->ctl, hClient, hDev, &h, BLACKWELL_CHANNEL_GPFIFO_B, &channel, 0),
+          "alloc channel");
+    NVA06F_CTRL_BIND_PARAMS bind = { .engineType = engine };
+    CHECK(rm_control(rm->ctl, hClient, H_CHAN, NVA06F_CTRL_CMD_BIND, &bind, sizeof bind), "channel bind");
+    NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS schedule = { .bEnable = NV_TRUE };
+    CHECK(rm_control(rm->ctl, hClient, H_CHAN, NVA06F_CTRL_CMD_GPFIFO_SCHEDULE,
+                       &schedule, sizeof schedule), "channel schedule");
+    NVC36F_CTRL_GPFIFO_SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX_PARAMS notify = { .index = WORK_SUBMIT_NOTIF_INDEX };
+    CHECK(rm_control(rm->ctl, hClient, H_CHAN, NVC36F_CTRL_CMD_GPFIFO_SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX,
+                       &notify, sizeof notify), "set token notif index");
+    NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN_PARAMS token = {0};
+    CHECK(rm_control(rm->ctl, hClient, H_CHAN, NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN,
+                       &token, sizeof token), "get work-submit token");
+    c->token = token.workSubmitToken;
+
+    /* ---- 7. NVDEC object on the channel ---- */
+    NV_NVDEC_ALLOCATION_PARAMETERS decoder = {
+        .size = sizeof decoder,
+        .engineInstance = NV2080_ENGINE_TYPE_NVDEC_IDX(engine),
+    };
+    h = H_NVDEC;
+    CHECK(rm_alloc(rm->ctl, hClient, H_CHAN, &h, NVCFB0_VIDEO_DECODER, &decoder, 0),
+          "alloc NVDEC object");
+    NV906F_CTRL_GET_CLASS_ENGINEID_PARAMS engine_id = { .hObject = H_NVDEC };
+    CHECK(rm_control(rm->ctl, hClient, H_CHAN, NV906F_CTRL_GET_CLASS_ENGINEID,
+                       &engine_id, sizeof engine_id), "get class engine id");
+
+    /* ---- 8. fence memory ---- */
+    CHECK(rm_sysmem_alloc(rm->gpu_fd, hClient, hDev, H_FENCEMEM, FENCE_BYTES, SYS_CACHED, &c->fence),
+          "alloc fence memory");
+    CHECK(rm_map_memory_dma(rm->ctl, hClient, hSub, hVA, H_FENCEMEM, 0, FENCE_BYTES,
+                             DMA_4KB | DMA_COHERENT, &c->fence_va), "map fence memory");
+    memset(c->fence.ptr, 0, FENCE_BYTES);
+
+    const uint32_t host[] = {
+        PB_INC(SUBCH_HOST, NVCA6F_SEM_ADDR_LO, 5),
+        (uint32_t)c->fence_va, c->fence_va >> 32, 1, 0,
+        DRF_DEF(CA6F, _SEM_EXECUTE, _OPERATION, _RELEASE),
+    };
+    CHECK(channel_submit(c, host, sizeof host / sizeof *host), "submit host semaphore");
+    CHECK(channel_wait(c, 0, 1), "host semaphore");
+    uint64_t fence = c->fence_va + 8;
+    const uint32_t decoder_bind[] = {
+        PB_INC(SUBCH_NVDEC, NVCA6F_SET_OBJECT, 1), engine_id.classEngineID,
+        PB_INC(SUBCH_NVDEC, NVC9B0_SEMAPHORE_A, 3), fence >> 32, (uint32_t)fence, 2,
+        PB_INC(SUBCH_NVDEC, NVC9B0_SEMAPHORE_D, 1),
+        DRF_DEF(C9B0, _SEMAPHORE_D, _OPERATION, _RELEASE),
+    };
+    CHECK(channel_submit(c, decoder_bind, sizeof decoder_bind / sizeof *decoder_bind), "submit NVDEC semaphore");
+    CHECK(channel_wait(c, 8, 2), "NVDEC semaphore");
+    return 0;
+}
+
+void channel_close(struct channel *c)
+{
+    rm_mapping *maps[] = { &c->fence, &c->userd, &c->pb, &c->errnote, &c->usermode };
+    for (size_t i = 0; i < sizeof maps / sizeof *maps; ++i)
+        if (maps[i]->base)
+            munmap(maps[i]->base, maps[i]->maplen);
+}
+
+int channel_invalidate(const struct channel *c)
+{
+    NV0080_CTRL_DMA_INVALIDATE_TLB_PARAMS args = {
+        .flags = DRF_DEF(0080, _CTRL_DMA_INVALIDATE_TLB, _ALL, _TRUE),
+    };
+    return rm_control(c->rm->ctl, c->rm->client, c->rm->device,
+                      NV0080_CTRL_CMD_DMA_INVALIDATE_TLB, &args, sizeof args);
+}
+
+int channel_map(const struct channel *c, NvHandle handle, size_t bytes, NvU32 flags, uint64_t *va)
+{
+    return rm_map_memory_dma(c->rm->ctl, c->rm->client, c->rm->device, H_VA,
+                             handle, 0, bytes, flags, va);
+}
+
+int channel_sysmem(const struct channel *c, NvHandle handle, size_t size, rm_mapping *map)
+{
+    return rm_sysmem_alloc(c->rm->gpu_fd, c->rm->client, c->rm->device, handle, size, SYS_CACHED, map);
+}
+
+int channel_surface(const struct channel *c, NvHandle handle, size_t size, rm_mapping *map, uint64_t *va)
+{
+    const struct rm_device *rm = c->rm;
+    NV_MEMORY_ALLOCATION_PARAMS params = {
+        .owner = 0xf00, /* Owner tag from the captured CPU-mappable surface allocation. */
+        .type = NVOS32_TYPE_IMAGE,
+        .flags = NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE |
+                 NVOS32_ALLOC_FLAGS_MEMORY_HANDLE_PROVIDED | NVOS32_ALLOC_FLAGS_MAP_NOT_REQUIRED,
+        .attr = DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _4KB) |
+                DRF_DEF(OS32, _ATTR, _FORMAT, _BLOCK_LINEAR) |
+                DRF_DEF(OS32, _ATTR, _COHERENCY, _WRITE_COMBINE),
+        .size = size, .alignment = 0x100,
+    };
+    int rc = rm_alloc(rm->ctl, rm->client, rm->device, &handle, NV01_MEMORY_LOCAL_USER, &params, 0);
+    if (rc)
+        return rc;
+    rc = rm_map_cpu(rm->ctl, rm->card.minor_number, rm->client, rm->subdevice, handle, size, map);
+    return rc ? rc : channel_map(c, handle, size, DMA_DEFER_TLB | DMA_4KB, va);
+}

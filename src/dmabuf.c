@@ -1,0 +1,240 @@
+#include "dmabuf.h"
+#include "codec.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <stdio.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <drm_fourcc.h>
+#include <xf86drm.h>
+#include <nvidia-drm-ioctl.h>
+#include <nvkms-kapi-private.h>
+#include <ctrl/ctrl0000/ctrl0000unix.h>
+#include <class/cl0040.h>
+#include <nv-ioctl-numbers.h>
+
+struct image_format {
+    const char *name;
+    uint32_t fourcc;
+    unsigned bytes_per_luma, planes, chroma_height;
+};
+
+static int open_render_node(const nv_pci_info_t *pci)
+{
+    drmDevicePtr devices[NV_MAX_DEVICES];
+    int count = drmGetDevices2(0, devices, NV_MAX_DEVICES);
+    if (count < 0)
+        return count;
+    int fd = -ENODEV;
+    for (int i = 0; i < count; ++i) {
+        drmDevicePtr dev = devices[i];
+        if (dev->bustype != DRM_BUS_PCI || !(dev->available_nodes & (1u << DRM_NODE_RENDER)))
+            continue;
+        drmPciBusInfoPtr bus = dev->businfo.pci;
+        if (bus->domain == pci->domain && bus->bus == pci->bus &&
+            bus->dev == pci->slot && bus->func == pci->function) {
+            fd = open(dev->nodes[DRM_NODE_RENDER], O_RDWR | O_CLOEXEC);
+            if (fd < 0)
+                fd = -errno;
+            break;
+        }
+    }
+    drmFreeDevices(devices, count);
+    return fd;
+}
+
+static EGLDisplay open_egl(int drm)
+{
+    PFNEGLQUERYDEVICESEXTPROC query_devices = (void *)eglGetProcAddress("eglQueryDevicesEXT");
+    PFNEGLQUERYDEVICESTRINGEXTPROC query_string = (void *)eglGetProcAddress("eglQueryDeviceStringEXT");
+    PFNEGLGETPLATFORMDISPLAYEXTPROC get_display = (void *)eglGetProcAddress("eglGetPlatformDisplayEXT");
+    EGLDeviceEXT devices[NV_MAX_DEVICES];
+    EGLint count;
+    struct stat target;
+    if (!query_devices || !query_string || !get_display || fstat(drm, &target) ||
+        !query_devices(NV_MAX_DEVICES, devices, &count))
+        return EGL_NO_DISPLAY;
+    for (EGLint i = 0; i < count; ++i) {
+        const char *node = query_string(devices[i], EGL_DRM_RENDER_NODE_FILE_EXT);
+        struct stat candidate;
+        if (node && !stat(node, &candidate) && candidate.st_rdev == target.st_rdev) {
+            EGLDisplay display = get_display(EGL_PLATFORM_DEVICE_EXT, devices[i], NULL);
+            if (display != EGL_NO_DISPLAY && eglInitialize(display, NULL, NULL))
+                return display;
+        }
+    }
+    return EGL_NO_DISPLAY;
+}
+
+static int export_image(const struct rm_device *rm, int drm, NvHandle handle,
+                        size_t size, unsigned pitch, int *rm_fd, int *prime_fd)
+{
+    *rm_fd = open("/dev/nvidiactl", O_RDWR | O_CLOEXEC);
+    if (*rm_fd < 0)
+        return -errno;
+    NvU32 gpu_id = rm->card.gpu_id;
+    int rc = rm_ioctl(*rm_fd, NV_ESC_ATTACH_GPUS_TO_FD, &gpu_id, sizeof gpu_id);
+    if (rc)
+        return rc;
+    NV0000_CTRL_OS_UNIX_EXPORT_OBJECT_TO_FD_PARAMS export = {
+        .fd = *rm_fd,
+        .object = {
+            .type = NV0000_CTRL_OS_UNIX_EXPORT_OBJECT_TYPE_RM,
+            .data.rmObject = { .hDevice = rm->device, .hParent = rm->device, .hObject = handle },
+        },
+    };
+    rc = rm_control(rm->ctl, rm->client, rm->client,
+                    NV0000_CTRL_CMD_OS_UNIX_EXPORT_OBJECT_TO_FD, &export, sizeof export);
+    if (rc)
+        return rc;
+    struct NvKmsKapiPrivImportMemoryParams layout = {
+        .memFd = *rm_fd,
+        .surfaceParams = {
+            .layout = NvKmsSurfaceMemoryLayoutBlockLinear,
+            .blockLinear = { .log2GobsPerBlock.y = 1, .pitchInBlocks = pitch / 64 },
+        },
+    };
+    struct drm_nvidia_gem_import_nvkms_memory_params gem = {
+        .mem_size = size, .nvkms_params_ptr = (uintptr_t)&layout, .nvkms_params_size = sizeof layout,
+    };
+    if (drmIoctl(drm, DRM_IOCTL_NVIDIA_GEM_IMPORT_NVKMS_MEMORY, &gem))
+        return -errno;
+    rc = drmPrimeHandleToFD(drm, gem.handle, DRM_CLOEXEC | DRM_RDWR, prime_fd);
+    if (rc)
+        rc = -errno;
+    struct drm_gem_close release = { .handle = gem.handle };
+    if (drmIoctl(drm, DRM_IOCTL_GEM_CLOSE, &release) && !rc)
+        rc = -errno;
+    return rc;
+}
+
+static bool probe_egl(EGLDisplay display, const struct image_format *format, int fd,
+                      unsigned pitch, unsigned chroma_offset, unsigned chroma_size, uint64_t modifier)
+{
+    PFNEGLQUERYDMABUFMODIFIERSEXTPROC query = (void *)eglGetProcAddress("eglQueryDmaBufModifiersEXT");
+    PFNEGLCREATEIMAGEKHRPROC create = (void *)eglGetProcAddress("eglCreateImageKHR");
+    PFNEGLDESTROYIMAGEKHRPROC destroy = (void *)eglGetProcAddress("eglDestroyImageKHR");
+    if (display == EGL_NO_DISPLAY || !query || !create || !destroy) {
+        printf(" egl=SKIP");
+        return true;
+    }
+    EGLuint64KHR mods[256];
+    EGLBoolean external[256];
+    EGLint count = 0;
+    bool advertised = false, external_only = false;
+    if (query(display, format->fourcc, 256, mods, external, &count))
+        for (EGLint i = 0; i < count; ++i)
+            if (mods[i] == modifier) {
+                advertised = true;
+                external_only = external[i];
+                break;
+            }
+
+    static const EGLint keys[3][5] = {
+        { EGL_DMA_BUF_PLANE0_FD_EXT, EGL_DMA_BUF_PLANE0_OFFSET_EXT, EGL_DMA_BUF_PLANE0_PITCH_EXT,
+          EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT },
+        { EGL_DMA_BUF_PLANE1_FD_EXT, EGL_DMA_BUF_PLANE1_OFFSET_EXT, EGL_DMA_BUF_PLANE1_PITCH_EXT,
+          EGL_DMA_BUF_PLANE1_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE1_MODIFIER_HI_EXT },
+        { EGL_DMA_BUF_PLANE2_FD_EXT, EGL_DMA_BUF_PLANE2_OFFSET_EXT, EGL_DMA_BUF_PLANE2_PITCH_EXT,
+          EGL_DMA_BUF_PLANE2_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE2_MODIFIER_HI_EXT },
+    };
+    EGLint attrs[37] = { EGL_WIDTH, TEST_WIDTH, EGL_HEIGHT, TEST_HEIGHT,
+                         EGL_LINUX_DRM_FOURCC_EXT, format->fourcc };
+    unsigned n = 6;
+    for (unsigned p = 0; p < format->planes; ++p) {
+        EGLint values[] = { fd, p ? chroma_offset + (p - 1) * chroma_size : 0,
+                            pitch, (uint32_t)modifier, modifier >> 32 };
+        for (unsigned j = 0; j < 5; ++j) {
+            attrs[n++] = keys[p][j];
+            attrs[n++] = values[j];
+        }
+    }
+    attrs[n] = EGL_NONE;
+    EGLImageKHR image = create(display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, attrs);
+    printf(" advertised=%s%s", advertised ? "yes" : "no", external_only ? "(external)" : "");
+    if (image == EGL_NO_IMAGE_KHR) {
+        printf(" egl=%s(0x%x)", advertised ? "FAIL" : "reject", eglGetError());
+        return !advertised;
+    }
+    printf(" egl=PASS");
+    return destroy(display, image) == EGL_TRUE;
+}
+
+int dmabuf_tests(const struct rm_device *rm)
+{
+    static const struct image_format formats[] = {
+        { "NV12", DRM_FORMAT_NV12, 1, 2, TEST_HEIGHT / 2 },
+        { "P010", DRM_FORMAT_P010, 2, 2, TEST_HEIGHT / 2 },
+        { "P012", DRM_FORMAT_P012, 2, 2, TEST_HEIGHT / 2 },
+        { "P016", DRM_FORMAT_P016, 2, 2, TEST_HEIGHT / 2 },
+        { "NV16", DRM_FORMAT_NV16, 1, 2, TEST_HEIGHT },
+        { "P210", DRM_FORMAT_P210, 2, 2, TEST_HEIGHT },
+        { "YUV444", DRM_FORMAT_YUV444, 1, 3, TEST_HEIGHT },
+#ifdef DRM_FORMAT_S416
+        { "S416", DRM_FORMAT_S416, 2, 3, TEST_HEIGHT },
+#endif
+    };
+    int drm = open_render_node(&rm->card.pci_info);
+    if (drm < 0) {
+        printf("  DMA-BUF SKIP (%s)\n", rm_error(drm));
+        return 0;
+    }
+    struct drm_nvidia_get_dev_info_params_575 info = {0};
+    if (drmIoctl(drm, DRM_IOCTL_NVIDIA_GET_DEV_INFO_575, &info)) {
+        printf("  DMA-BUF FAIL (get DRM device info: %s)\n", rm_error(-errno));
+        close(drm);
+        return 1;
+    }
+    if (!info.supports_alloc || info.gpu_id != rm->card.gpu_id) {
+        printf("  DMA-BUF SKIP (DRM device does not match or cannot allocate)\n");
+        close(drm);
+        return 0;
+    }
+    uint64_t modifier = DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(0, info.sector_layout,
+        info.page_kind_generation, info.generic_page_kind, 1);
+    EGLDisplay display = open_egl(drm);
+    printf("  DMA-BUF synthetic VRAM block-linear modifier=0x%016" PRIx64
+           " egl-device=%s\n", modifier, display == EGL_NO_DISPLAY ? "unavailable" : "available");
+
+    int failures = 0;
+    for (unsigned i = 0; i < sizeof formats / sizeof *formats; ++i) {
+        const struct image_format *format = &formats[i];
+        unsigned pitch = TEST_WIDTH * format->bytes_per_luma;
+        unsigned chroma_offset = pitch * ((TEST_HEIGHT + 31) & ~31u);
+        unsigned chroma_size = pitch * ((format->chroma_height + 31) & ~31u);
+        size_t size = (chroma_offset + (format->planes - 1) * chroma_size + 0xffffu) & ~0xffffu;
+        NV_MEMORY_ALLOCATION_PARAMS params = {
+            .owner = rm->client, .type = NVOS32_TYPE_IMAGE, .size = size,
+            .flags = NVOS32_ALLOC_FLAGS_PERSISTENT_VIDMEM | NVOS32_ALLOC_FLAGS_MAP_NOT_REQUIRED |
+                     NVOS32_ALLOC_FLAGS_IGNORE_BANK_PLACEMENT,
+            .attr = DRF_DEF(OS32, _ATTR, _PHYSICALITY, _CONTIGUOUS) |
+                    DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _BIG) | DRF_DEF(OS32, _ATTR, _FORMAT, _BLOCK_LINEAR),
+        };
+        NvHandle handle = 0x90 + i;
+        int export_fd = -1, prime_fd = -1;
+        int rc = rm_alloc(rm->ctl, rm->client, rm->device, &handle, NV01_MEMORY_LOCAL_USER, &params, 0);
+        if (!rc)
+            rc = export_image(rm, drm, handle, size, pitch, &export_fd, &prime_fd);
+        printf("    %-6s", format->name);
+        if (rc) {
+            printf(" prime=FAIL (%s)", rm_error(rc));
+            ++failures;
+        } else {
+            printf(" prime=PASS");
+            failures += !probe_egl(display, format, prime_fd, pitch, chroma_offset, chroma_size, modifier);
+        }
+        putchar('\n');
+        if (prime_fd >= 0)
+            close(prime_fd);
+        if (export_fd >= 0)
+            close(export_fd);
+    }
+    if (display != EGL_NO_DISPLAY)
+        eglTerminate(display);
+    close(drm);
+    return failures;
+}

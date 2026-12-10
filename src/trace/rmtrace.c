@@ -7,9 +7,9 @@
  * exactly what libvdpau_nvidia.so asks the kernel for: channel group,
  * channel, VA space, memory, usermode doorbell, NVDEC object, ...
  *
- *   gcc -shared -fPIC -O1 -Wall -Wextra -o rmtrace.so rmtrace.c -ldl
- *   RMTRACE_OUT=trace.log LD_PRELOAD=$PWD/rmtrace.so vdpauinfo
- *   RMTRACE_OUT=trace.log LD_PRELOAD=$PWD/rmtrace.so mpv --hwdec=vdpau clip.webm
+ *   make nvdec_compat
+ *   RMTRACE_OUT=trace.log LD_PRELOAD=$PWD/build/rmtrace.so vdpauinfo
+ *   RMTRACE_OUT=trace.log LD_PRELOAD=$PWD/build/rmtrace.so mpv --hwdec=vdpau clip.webm
  *
  * Environment:
  *   RMTRACE_OUT      output file (default: stderr)
@@ -20,9 +20,10 @@
  *
  * Struct offsets used here for NVOS64 / NVOS54 / NVOS33 / NVOS46 were read
  * from libvdpau_nvidia.so 615.78.08; all other payloads are hexdumped raw.
- * Memory contents written through mmap()ed pushbuffers are NOT captured here.
+ * RMTRACE_NVDEC enables VDPAU render-time GPFIFO and descriptor snapshots.
  */
 #define _GNU_SOURCE
+#include "submission.h"
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -57,7 +58,7 @@ static pthread_once_t once = PTHREAD_ONCE_INIT;
 static int out_fd = 2;
 static size_t maxdump = 4096;
 static size_t default_params = 256;   /* bytes to dump when paramsSize == 0 but a pointer is given */
-static int trace_all;
+static int trace_all, trace_nvdec;
 static struct timespec t0;
 static char *fdpath[MAXFD];
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -80,6 +81,7 @@ static void init(void)
     clock_gettime(CLOCK_MONOTONIC, &t0);
     if (getenv("RMTRACE_MAXDUMP"))
         maxdump = strtoul(getenv("RMTRACE_MAXDUMP"), NULL, 0);
+    trace_nvdec = getenv("RMTRACE_NVDEC") != NULL;
     trace_all = getenv("RMTRACE_ALL") != NULL;
     if (getenv("RMTRACE_DEFAULT_PARAMS"))
         default_params = strtoul(getenv("RMTRACE_DEFAULT_PARAMS"), NULL, 0);
@@ -250,6 +252,10 @@ static int trace_ioctl(int fd, unsigned long req, void *arg)
     /* secondary parameter block for ALLOC (NVOS64) / CONTROL (NVOS54) */
     if (pre && inner_nr == 0x2b && inner_size >= 48) {
         pptr = u64(pre, 16); uspsz = u32(pre, 32);
+    } else if (trace_nvdec && pre && inner_nr == 0x2b &&
+               (inner_size == 32 || inner_size == 40)) {
+        pptr = u64(pre, 16);
+        uspsz = inner_size == 32 ? u32(pre, 24) : 0;
     } else if (pre && inner_nr == 0x2a && inner_size >= 32) {
         pptr = u64(pre, 16); uspsz = u32(pre, 24);
     }
@@ -269,6 +275,8 @@ static int trace_ioctl(int fd, unsigned long req, void *arg)
     errno = 0;
     rc = real_ioctl(fd, req, arg);
     err = errno;
+    if (trace_nvdec && !rc && payload)
+        submission_ioctl(inner_nr, payload, inner_size, ppre, pgot);
 
     if (ppre) {
         ppost = malloc(pgot);
@@ -433,6 +441,8 @@ int close(int fd)
         fdpath[fd] = NULL;
         pthread_mutex_unlock(&mu);
     }
+    if (trace_nvdec)
+        submission_close(fd);
     return real_close(fd);
 }
 
@@ -478,7 +488,11 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
     int e = errno;
     if (fd >= 0 && fd < MAXFD && fdpath[fd]) {
         log_mmap("mmap", addr, len, prot, flags, fd, off, r);
-        if (r != MAP_FAILED) remember_map(r, len, fd);
+        if (r != MAP_FAILED) {
+            remember_map(r, len, fd);
+            if (trace_nvdec)
+                submission_mmap(fd, r, len);
+        }
     }
     errno = e;
     return r;
@@ -491,7 +505,11 @@ void *mmap64(void *addr, size_t len, int prot, int flags, int fd, off_t off)
     int e = errno;
     if (fd >= 0 && fd < MAXFD && fdpath[fd]) {
         log_mmap("mmap64", addr, len, prot, flags, fd, off, r);
-        if (r != MAP_FAILED) remember_map(r, len, fd);
+        if (r != MAP_FAILED) {
+            remember_map(r, len, fd);
+            if (trace_nvdec)
+                submission_mmap(fd, r, len);
+        }
     }
     errno = e;
     return r;
@@ -506,6 +524,8 @@ int munmap(void *addr, size_t len)
         if (maps[i].addr == addr) { tracked = 1; maps[i].addr = NULL; break; }
     pthread_mutex_unlock(&mu);
     int rc = real_munmap(addr, len), e = errno;
+    if (!rc && trace_nvdec)
+        submission_unmap(addr, len);
     if (tracked) {
         char *b = NULL; size_t l = 0;
         FILE *f = rec_begin(&b, &l);

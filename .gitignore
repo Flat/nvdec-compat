@@ -39,3 +39,13 @@
 /nvdec_preview
 /samples/smptebars_mpeg2.ts
 /samples/testsrc2_mpeg2.ts
+/src/nvdec_compat
+/src/*.o
+/src/*.d
+/samples/compat/*.ts
+/samples/compat/*.nv12
+/samples/compat/av1-inter-*.ivf
+/samples/compat/av1-inter-*.raw
+
+/build/
+/samples/compat/*.p010

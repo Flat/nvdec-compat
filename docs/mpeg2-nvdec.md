@@ -24,13 +24,13 @@ Use an incrementing packet header `0x20000000 | (count << 16) | (subchannel << 1
 
 Allocate noncontiguous cached `NV01_MEMORY_SYSTEM` under the device for the picture setup (`0x4400` bytes) and slice stream (`0x100000` bytes). CPU-map both for writes. DMA-map them into the class `0x0070` object with device ownership and `NVOS46_FLAGS` for 4 KiB pages and deferred TLB invalidation. Enable cache snooping for the stream map. Place the picture descriptor at offset zero and the slice table at `0x200` in the setup allocation.
 
-For direct display, allocate three device-child `NV01_MEMORY_LOCAL_USER` surfaces with `NV_MEMORY_ALLOCATION_PARAMS`. Set `owner` to the client, `type=NVOS32_TYPE_IMAGE`, and `flags=PERSISTENT_VIDMEM | MAP_NOT_REQUIRED | IGNORE_BANK_PLACEMENT` from `NVOS32_ALLOC_FLAGS_*`. Encode contiguous, big-page and block-linear attributes with the `NVOS32_ATTR` fields. Allocate `0x60000` bytes per surface. DMA-map the full size through class `0x0070`, with device ownership, 4 KiB page size and deferred TLB invalidation. These surfaces provide both output and reference storage. The diagnostic file dump uses a CPU-mappable local-user variant described in the [prototype](../nvdec_stagea.c).
+For direct display, allocate three device-child `NV01_MEMORY_LOCAL_USER` surfaces with `NV_MEMORY_ALLOCATION_PARAMS`. Set `owner` to the client, `type=NVOS32_TYPE_IMAGE`, and `flags=PERSISTENT_VIDMEM | MAP_NOT_REQUIRED | IGNORE_BANK_PLACEMENT` from `NVOS32_ALLOC_FLAGS_*`. Encode contiguous, big-page and block-linear attributes with the `NVOS32_ATTR` fields. Allocate `0x60000` bytes per surface. DMA-map the full size through class `0x0070`, with device ownership, 4 KiB page size and deferred TLB invalidation. These surfaces provide both output and reference storage. The diagnostic file dump uses a CPU-mappable local-user variant described in the [prototype](../build/nvdec_stagea.c).
 
 After the deferred maps and before the first GPU access to them, send device control `NV0080_CTRL_CMD_DMA_INVALIDATE_TLB` (`0x0080180c`) with `NV0080_CTRL_DMA_INVALIDATE_TLB_PARAMS.hVASpace=0` and `ALL=TRUE` (dwords `0, 1`). The omitted invalidation produced a PTE read fault at the picture descriptor VA in an earlier replay. [Memory and mapping parameters](../open-gpu-kernel-modules/src/common/sdk/nvidia/inc/nvos.h) · [Device DMA controls](../open-gpu-kernel-modules/src/common/sdk/nvidia/inc/ctrl/ctrl0080/ctrl0080dma.h)
 
 ### Assemble one picture
 
-1. Demux video PES from 188-byte TS packets and parse the MPEG-2 elementary stream in coded order. Keep sequence dimensions, chroma and quantization state across pictures. Start with the defaults in the parser and load transmitted matrices into raster order using the MPEG-2 zigzag. Use the picture start code for coding type and extension 8 for the four `f_code` values, intra DC precision, frame structure, top-field-first, frame prediction/DCT, concealment vectors, quantizer scale, intra VLC and alternate scan. The validated path is progressive 640×360 4:2:0 with I/P/B frame pictures. [Transport and picture parser](../mpeg2_ts.c)
+1. Demux video PES from 188-byte TS packets and parse the MPEG-2 elementary stream in coded order. Keep sequence dimensions, chroma and quantization state across pictures. Start with the defaults in the parser and load transmitted matrices into raster order using the MPEG-2 zigzag. Use the picture start code for coding type and extension 8 for the four `f_code` values, intra DC precision, frame structure, top-field-first, frame prediction/DCT, concealment vectors, quantizer scale, intra VLC and alternate scan. The validated path is progressive 640×360 4:2:0 with I/P/B frame pictures. [Transport and picture parser](../src/decode/mpeg2_ts.c)
 2. Populate a zeroed `nvdec_mpeg2_pic_s` from those fields. Use `sizeof=0x158`, macroblock dimensions 40×23 and the progressive surface fields in the [surface table](#directly-share-the-mpeg-2-decode-and-reference-surface). For the complete offset tuple, set the luma top/bottom/frame offsets to `{0,0x1e0,0}` and chroma top/bottom/frame to `{0x3c0,0x4b0,0x3c0}`, in units of 256 bytes. [Firmware descriptor definition](../open-gpu-doc/classes/video/nvdec_drv.h)
 3. Copy the picture's slices with their start codes to the stream allocation. Write one 32-bit byte offset per slice and a final offset equal to the length before the suffix. Append the 16-byte suffix `00 00 01 b7 00 00 00 00 00 00 01 b7 00 00 00 00` to the stream, set `stream_len` to the resulting length and set `slice_count` to the number of slices. Bounds-check both input allocations, including the sentinel and suffix.
 
@@ -63,9 +63,14 @@ From the repository root, with NVIDIA's `open-gpu-doc` checkout alongside the so
 ffmpeg -nostdin -i samples/smptebars_mpeg2.mp4 -map 0:v:0 -c:v copy \
     -f mpegts samples/smptebars_mpeg2.ts
 
-make nvdec_stagea
+# Build the historical standalone probe separately from the compat app.
+mkdir -p build
+cc -std=gnu11 -O2 -Iopen-gpu-doc \
+    -Iopen-gpu-kernel-modules/src/common/sdk/nvidia/inc \
+    -Iopen-gpu-kernel-modules/kernel-open/common/inc \
+    nvdec_stagea.c src/decode/mpeg2_ts.c -o build/nvdec_stagea
 env -u DISPLAY -u WAYLAND_DISPLAY -u LD_PRELOAD \
-    ./nvdec_stagea --mpeg2 direct.nv12
+    ./build/nvdec_stagea --mpeg2 direct.nv12
 
 # Generate the independent reference on the NVIDIA host with a working X display.
 ffmpeg -nostdin -hwaccel vdpau -hwaccel_output_format vdpau \
@@ -82,7 +87,7 @@ The bundled sample contains 25 I-pictures and 275 P-pictures. To exercise output
 ```sh
 ffmpeg -nostdin -i samples/smptebars_mpeg2.ts -map 0:v:0 -an \
     -c:v mpeg2video -bf 2 -g 12 -frames:v 36 -f mpegts bframes.ts
-./nvdec_stagea --input bframes.ts --mpeg2 bframes-direct.nv12
+./build/nvdec_stagea --input bframes.ts --mpeg2 bframes-direct.nv12
 ```
 
 The same VDPAU capture and `cmp` procedure passed for all 36 frames of that stream, including 23 B-pictures.
@@ -143,10 +148,18 @@ A separate Vulkan Video capability query on this card reports that H.264 Main pr
 Build the X11/EGL preview with the development packages for `egl`, `glesv2`, `x11`, and `libdrm`, and the NVIDIA ABI headers from the existing `nvidia-vaapi-driver` and `open-gpu-kernel-modules` checkouts. Run it on an X display whose EGL implementation advertises the block-linear NV12 modifier above, with access to the matching NVIDIA DRM render node. The preview targets the recent NVIDIA DRM device-info ABI used by the tested 615.78.08 driver.
 
 ```sh
-make nvdec_preview
-./nvdec_preview --display
-./nvdec_preview --display --input samples/testsrc2_mpeg2.ts
-./nvdec_preview --display --verify reference.nv12
+mkdir -p build
+cc -std=gnu11 -O2 -DNVDEC_PREVIEW -Iopen-gpu-doc \
+    -Iopen-gpu-kernel-modules/src/common/sdk/nvidia/inc \
+    -Iopen-gpu-kernel-modules/kernel-open/common/inc \
+    -Iopen-gpu-kernel-modules/src/common/unix/common/inc \
+    -Invidia-vaapi-driver/nvidia-include \
+    $(pkg-config --cflags egl glesv2 x11 libdrm) \
+    nvdec_stagea.c src/decode/mpeg2_ts.c nv12_display.c \
+    $(pkg-config --libs egl glesv2 x11 libdrm) -o build/nvdec_preview
+./build/nvdec_preview --display
+./build/nvdec_preview --display --input samples/testsrc2_mpeg2.ts
+./build/nvdec_preview --display --verify reference.nv12
 ```
 
 The preview imports each of the three DMA-BUFs once and draws directly from the selected surface. No decoded image is CPU-mapped, staged, or copied into a second image. NVDEC completion gates GL sampling. A GL fence per surface gates NVDEC overwrite. Read-only uses as references do not wait on presentation. The preview paces the bundled streams at 30 fps.
@@ -276,7 +289,7 @@ Build `rmtrace.so` as described in the README. On an NVIDIA host with a working 
 
 ```sh
 RMTRACE_OUT=/tmp/mpeg2-ioctl.log RMTRACE_DEFAULT_PARAMS=152 \
-LD_PRELOAD="$PWD/rmtrace.so" \
+LD_PRELOAD="$PWD/build/rmtrace.so" \
 mpv --no-config --no-audio --hwdec=vdpau-copy --hwdec-codecs=all \
     --vo=null --frames=4 samples/smptebars_mpeg2.mp4
 ```

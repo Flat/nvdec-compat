@@ -6,6 +6,10 @@ This document describes the NVIDIA VDPAU decoder API at the kernel driver level,
 
 The kernel-only MPEG-2 prototype directly imports its VRAM-backed decode/reference DMA-BUFs into EGL for display. The bundled SMPTE and moving samples match VDPAU. See [MPEG-2 through NVIDIA RM and NVDEC](docs/mpeg2-nvdec.md) for the implementation and verification commands.
 
+## Hardware compatibility report
+
+Run `make nvdec_compat compat-samples` and `./build/nvdec_compat` to collect GPU and driver inventory and run the available decode and DMA-BUF checks. See the [compatibility app guide](docs/nvdec-compat.md) for options, prerequisites and report details.
+
 ## Implementation guides
 
 1. [RM kernel API](docs/rm-kernel-api.md) covers Linux ioctl requests, parameter blocks and return values.
@@ -26,26 +30,24 @@ vaapi-nvidia-driver/
 ├── samples/                  # Reference: A set of video files in various codecs.
 ├── nvrm.c                    # Wrapper for Core RM API
 ├── nvdec_info.c              # Sample vdpauinfo implementation using nvrm.
-├── rmtrace.c                 # LD_PRELOAD library for tracing various system calls (like ioctls)
+├── src/decode/              # Codec-specific compat tests
+├── src/trace/               # VDPAU client launcher and RM ioctl tracer
 ├── Makefile                  # Build config
 └── README.md                 # This documentation
 
 ```
-Build with:
-```bash
-gcc -std=gnu11 -Wall -Wextra nvdec_info.c -o nvdec_info
-gcc -std=gnu23 -Wall -Wextra -DNVRM_SELFTEST nvrm.c -o nvrm_test
-gcc -shared -fPIC -O1 -Wall -Wextra -o rmtrace.so rmtrace.c -ldl
-```
-### rmtrace.so
+Run `make` to build the compatibility app and preload tracer in `build/`. The older standalone experiments remain in the repository as reference code.
 
-A LD_PRELOAD library that produces traces. Can be run as follows:
+To capture a VDPAU run and bundle it with the inventory report:
+
+```sh
+./build/nvdec_compat --info-only --trace-vdpau samples/compat/mpeg2-ipb.ts vdpau-trace.tar.gz
 ```
-RMTRACE_OUT=trace.log LD_PRELOAD=$PWD/rmtrace.so vdpauinfo
-```
-Can also be used to trace video decoding using:
-```
-RMTRACE_OUT=decode.log LD_PRELOAD=$PWD/rmtrace.so mpv --hwdec=vdpau-copy --vo=null --frames=5 <video file>
+
+To preload the tracer in another client directly:
+
+```sh
+RMTRACE_OUT=trace.log LD_PRELOAD="$PWD/build/rmtrace.so" vdpauinfo
 ```
 
 ---

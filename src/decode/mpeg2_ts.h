@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "open-gpu-doc/classes/video/nvdec_drv.h"
+#include <classes/video/nvdec_drv.h>
 
 enum mpeg2_picture_type { MPEG2_PICTURE_I = 1, MPEG2_PICTURE_P, MPEG2_PICTURE_B };
 

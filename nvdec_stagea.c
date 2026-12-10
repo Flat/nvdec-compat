@@ -45,7 +45,7 @@
 
 #include <time.h>
 
-#include "mpeg2_ts.h"
+#include "src/decode/mpeg2_ts.h"
 
 /* The captured CFB0 packets use the method offsets published for C9B0. */
 #include "open-gpu-doc/classes/video/clc9b0.h"
