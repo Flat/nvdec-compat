@@ -16,6 +16,8 @@ Run `make nvdec_compat compat-samples` and `./build/nvdec_compat` to collect GPU
 2. [GPU initialization and object classes](docs/gpu-initialization.md) covers GPU selection, fd association, the RM object tree and channel setup.
 3. [MPEG-2 decoding and display](docs/mpeg2-nvdec.md) covers firmware inputs, command submission, references, display order and DMA-BUF export.
 
+The [codec feature coverage matrix](docs/nvdec-codec-coverage.md) tracks NVIDIA support, direct decoder implementation, and fixture coverage for each codec.
+
 See the [NVDEC surface matrix](docs/nvdec-surfaces.md) for codec and bit-depth coverage. The [AV1 keyframe replay](docs/av1-nvdec.md) records the first kernel-only AV1 decode and its captured buffer inputs.
 
 ## Files in This Project

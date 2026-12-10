@@ -281,10 +281,14 @@ static void decode_methods(FILE *f, struct fifo *fifo, const uint32_t *words, un
                 sub[s].next = (uint64_t)value << 8;
             if (m == NVC9B0_SET_IN_BUF_BASE_OFFSET && (opcode != 3 || j == 0))
                 sub[s].stream = (uint64_t)value << 8;
-            if (m == NVC9B0_AV1_SET_PROB_TAB_READ_BUF_OFFSET && (opcode != 3 || j == 0))
+            if ((m == NVC9B0_AV1_SET_PROB_TAB_READ_BUF_OFFSET ||
+                 m == NVC9B0_VP9_SET_PROB_TAB_BUF_OFFSET) && (opcode != 3 || j == 0))
                 sub[s].cdf = (uint64_t)value << 8;
+            if (m == NVC9B0_VP9_SET_TILE_SIZE_BUF_OFFSET && (opcode != 3 || j == 0))
+                sub[s].next = (uint64_t)value << 8;
             if (m == NVC9B0_EXECUTE && sub[s].setup) {
                 bool av1 = sub[s].codec == NVC9B0_SET_CONTROL_PARAMS_CODEC_TYPE_AV1;
+                bool vp9 = sub[s].codec == NVC9B0_SET_CONTROL_PARAMS_CODEC_TYPE_VP9;
                 size_t size = av1 ? MAX_SETUP : 4096;
                 const char *sizing = "mapping-window";
                 uint64_t next = av1 ? sub[s].stream : sub[s].next;
@@ -299,6 +303,13 @@ static void decode_methods(FILE *f, struct fifo *fifo, const uint32_t *words, un
                 dump_buffer(f, fifo->client, "picture setup", sub[s].setup, size, sizing);
                 if (av1 && renders == 1 && sub[s].cdf)
                     dump_buffer(f, fifo->client, "AV1 initial CDF", sub[s].cdf, 0x3000, "cdf-window");
+                if (vp9 && sub[s].cdf)
+                    dump_buffer(f, fifo->client, "VP9 probabilities", sub[s].cdf,
+                                sizeof(nvdec_vp9EntropyProbs_t), "vp9-probability-struct");
+                if (vp9 && sub[s].next)
+                    dump_buffer(f, fifo->client, "VP9 tile records", sub[s].next, 256, "tile-window");
+                if (vp9 && sub[s].stream)
+                    dump_buffer(f, fifo->client, "VP9 stream prefix", sub[s].stream, 64, "prefix");
                 sub[s].setup = 0;
                 sub[s].next = 0;
                 sub[s].stream = 0;

@@ -47,7 +47,7 @@ static int open_render_node(const nv_pci_info_t *pci)
     return fd;
 }
 
-static EGLDisplay open_egl(int drm)
+EGLDisplay dmabuf_open_egl(int drm)
 {
     PFNEGLQUERYDEVICESEXTPROC query_devices = (void *)eglGetProcAddress("eglQueryDevicesEXT");
     PFNEGLQUERYDEVICESTRINGEXTPROC query_string = (void *)eglGetProcAddress("eglQueryDeviceStringEXT");
@@ -70,8 +70,8 @@ static EGLDisplay open_egl(int drm)
     return EGL_NO_DISPLAY;
 }
 
-static int export_image(const struct rm_device *rm, int drm, NvHandle handle,
-                        size_t size, unsigned pitch, int *rm_fd, int *prime_fd)
+int dmabuf_export_vram(const struct rm_device *rm, int drm, NvHandle handle,
+                        size_t size, unsigned pitch, bool block_linear, int *rm_fd, int *prime_fd)
 {
     *rm_fd = open("/dev/nvidiactl", O_RDWR | O_CLOEXEC);
     if (*rm_fd < 0)
@@ -94,7 +94,7 @@ static int export_image(const struct rm_device *rm, int drm, NvHandle handle,
     struct NvKmsKapiPrivImportMemoryParams layout = {
         .memFd = *rm_fd,
         .surfaceParams = {
-            .layout = NvKmsSurfaceMemoryLayoutBlockLinear,
+            .layout = block_linear ? NvKmsSurfaceMemoryLayoutBlockLinear : NvKmsSurfaceMemoryLayoutPitch,
             .blockLinear = { .log2GobsPerBlock.y = 1, .pitchInBlocks = pitch / 64 },
         },
     };
@@ -110,6 +110,38 @@ static int export_image(const struct rm_device *rm, int drm, NvHandle handle,
     if (drmIoctl(drm, DRM_IOCTL_GEM_CLOSE, &release) && !rc)
         rc = -errno;
     return rc;
+}
+
+int dmabuf_open_device(const struct rm_device *rm, uint64_t *modifier)
+{
+    int drm = open_render_node(&rm->card.pci_info);
+    if (drm < 0)
+        return drm;
+    struct drm_nvidia_get_dev_info_params_575 info = {0};
+    int rc = 0;
+    if (drmIoctl(drm, DRM_IOCTL_NVIDIA_GET_DEV_INFO_575, &info))
+        rc = -errno;
+    else if (!info.supports_alloc || info.gpu_id != rm->card.gpu_id)
+        rc = -ENOTSUP;
+    if (rc) {
+        close(drm);
+        return rc;
+    }
+    *modifier = DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(0, info.sector_layout,
+        info.page_kind_generation, info.generic_page_kind, 1);
+    return drm;
+}
+
+int dmabuf_alloc_vram(const struct rm_device *rm, NvHandle handle, size_t size)
+{
+    NV_MEMORY_ALLOCATION_PARAMS params = {
+        .owner = rm->client, .type = NVOS32_TYPE_IMAGE, .size = size,
+        .flags = NVOS32_ALLOC_FLAGS_PERSISTENT_VIDMEM | NVOS32_ALLOC_FLAGS_MAP_NOT_REQUIRED |
+                 NVOS32_ALLOC_FLAGS_IGNORE_BANK_PLACEMENT,
+        .attr = DRF_DEF(OS32, _ATTR, _PHYSICALITY, _CONTIGUOUS) |
+                DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _BIG) | DRF_DEF(OS32, _ATTR, _FORMAT, _BLOCK_LINEAR),
+    };
+    return rm_alloc(rm->ctl, rm->client, rm->device, &handle, NV01_MEMORY_LOCAL_USER, &params, 0);
 }
 
 static bool probe_egl(EGLDisplay display, const struct image_format *format, int fd,
@@ -178,25 +210,14 @@ int dmabuf_tests(const struct rm_device *rm)
         { "S416", DRM_FORMAT_S416, 2, 3, TEST_HEIGHT },
 #endif
     };
-    int drm = open_render_node(&rm->card.pci_info);
+    uint64_t modifier;
+    int drm = dmabuf_open_device(rm, &modifier);
     if (drm < 0) {
-        printf("  DMA-BUF SKIP (%s)\n", rm_error(drm));
-        return 0;
+        bool skip = drm == -ENODEV || drm == -ENOTSUP || drm == -EACCES || drm == -ENOENT;
+        printf("  DMA-BUF %s (%s)\n", skip ? "SKIP" : "FAIL", rm_error(drm));
+        return !skip;
     }
-    struct drm_nvidia_get_dev_info_params_575 info = {0};
-    if (drmIoctl(drm, DRM_IOCTL_NVIDIA_GET_DEV_INFO_575, &info)) {
-        printf("  DMA-BUF FAIL (get DRM device info: %s)\n", rm_error(-errno));
-        close(drm);
-        return 1;
-    }
-    if (!info.supports_alloc || info.gpu_id != rm->card.gpu_id) {
-        printf("  DMA-BUF SKIP (DRM device does not match or cannot allocate)\n");
-        close(drm);
-        return 0;
-    }
-    uint64_t modifier = DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(0, info.sector_layout,
-        info.page_kind_generation, info.generic_page_kind, 1);
-    EGLDisplay display = open_egl(drm);
+    EGLDisplay display = dmabuf_open_egl(drm);
     printf("  DMA-BUF synthetic VRAM block-linear modifier=0x%016" PRIx64
            " egl-device=%s\n", modifier, display == EGL_NO_DISPLAY ? "unavailable" : "available");
 
@@ -207,18 +228,11 @@ int dmabuf_tests(const struct rm_device *rm)
         unsigned chroma_offset = pitch * ((TEST_HEIGHT + 31) & ~31u);
         unsigned chroma_size = pitch * ((format->chroma_height + 31) & ~31u);
         size_t size = (chroma_offset + (format->planes - 1) * chroma_size + 0xffffu) & ~0xffffu;
-        NV_MEMORY_ALLOCATION_PARAMS params = {
-            .owner = rm->client, .type = NVOS32_TYPE_IMAGE, .size = size,
-            .flags = NVOS32_ALLOC_FLAGS_PERSISTENT_VIDMEM | NVOS32_ALLOC_FLAGS_MAP_NOT_REQUIRED |
-                     NVOS32_ALLOC_FLAGS_IGNORE_BANK_PLACEMENT,
-            .attr = DRF_DEF(OS32, _ATTR, _PHYSICALITY, _CONTIGUOUS) |
-                    DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _BIG) | DRF_DEF(OS32, _ATTR, _FORMAT, _BLOCK_LINEAR),
-        };
         NvHandle handle = 0x90 + i;
         int export_fd = -1, prime_fd = -1;
-        int rc = rm_alloc(rm->ctl, rm->client, rm->device, &handle, NV01_MEMORY_LOCAL_USER, &params, 0);
+        int rc = dmabuf_alloc_vram(rm, handle, size);
         if (!rc)
-            rc = export_image(rm, drm, handle, size, pitch, &export_fd, &prime_fd);
+            rc = dmabuf_export_vram(rm, drm, handle, size, pitch, true, &export_fd, &prime_fd);
         printf("    %-6s", format->name);
         if (rc) {
             printf(" prime=FAIL (%s)", rm_error(rc));

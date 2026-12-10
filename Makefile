@@ -12,13 +12,13 @@ NV_CPPFLAGS = -I "$(OPEN_GPU_DOC)" \
 	-I "$(OPEN_GPU_KERNEL_MODULES)/src/common/unix/common/inc" \
 	-I "$(OPEN_GPU_KERNEL_MODULES)/src/nvidia-modeset/kapi/interface" \
 	-I nvidia-vaapi-driver/nvidia-include
-EGL_DRM_CFLAGS = $(shell $(PKG_CONFIG) --cflags egl libdrm gstreamer-codecparsers-1.0)
-EGL_DRM_LIBS = $(shell $(PKG_CONFIG) --libs egl libdrm gstreamer-codecparsers-1.0)
+EGL_DRM_CFLAGS = $(shell $(PKG_CONFIG) --cflags egl glesv2 libdrm gstreamer-codecparsers-1.0)
+EGL_DRM_LIBS = $(shell $(PKG_CONFIG) --libs egl glesv2 libdrm gstreamer-codecparsers-1.0)
 WARNINGS = -std=gnu11 -Wall -Wextra
 CFLAGS ?= -O2
 
-COMPAT_SOURCES = main.c report.c rm.c channel.c dmabuf.c \
-	decode/codec.c decode/mpeg2.c decode/mpeg2_ts.c decode/av1.c decode/av1_stream.c trace/vdpau.c
+COMPAT_SOURCES = main.c report.c rm.c channel.c dmabuf.c dmabuf_display.c \
+	decode/codec.c decode/mpeg2.c decode/mpeg2_ts.c decode/av1.c decode/av1_grain.c decode/av1_stream.c decode/vp9.c decode/vp9_probs.c trace/vdpau.c
 OBJECTS = $(addprefix $(BUILD_DIR)/,$(COMPAT_SOURCES:.c=.o))
 TRACE_OBJECTS = $(addprefix $(BUILD_DIR)/trace/,rmtrace.o submission.o)
 
@@ -41,7 +41,7 @@ $(BUILD_DIR)/%.o: src/%.c
 	$(CC) $(CPPFLAGS) -D_GNU_SOURCE -Isrc -Isrc/decode $(NV_CPPFLAGS) $(CFLAGS) $(EGL_DRM_CFLAGS) $(WARNINGS) -MMD -MP -c $< -o $@
 
 compat-samples:
-	./samples/gencompat.sh
+	./samples/gencompat.sh --av1-variants
 
 clean:
 	rm -f -- "$(BUILD_DIR)/nvdec_compat" "$(BUILD_DIR)/rmtrace.so" \

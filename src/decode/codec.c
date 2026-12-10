@@ -23,11 +23,10 @@ static void detile_plane(uint8_t *dst, const uint8_t *src, unsigned pitch, unsig
     }
 }
 
-static void detile_p010_chroma(uint8_t *dst, const uint8_t *src, unsigned pitch)
+static void detile_4row_gob(uint8_t *dst, const uint8_t *src, unsigned pitch, unsigned height)
 {
-    /* The tested P010 UV plane uses four-row groups within each GOB.
-     * A 32-byte half-GOB contains two 16-byte tiles over four rows. */
-    for (unsigned y = 0; y < TEST_HEIGHT / 2; ++y) {
+    /* A 32-byte half-GOB contains two 16-byte tiles over four rows. */
+    for (unsigned y = 0; y < height; ++y) {
         unsigned band = y / 16 * 16 * pitch + y % 16 / 8 * 512;
         unsigned row = y % 8 / 4 * 128 + y % 4 * 16;
         for (unsigned x = 0; x < pitch; x += 16) {
@@ -38,18 +37,21 @@ static void detile_p010_chroma(uint8_t *dst, const uint8_t *src, unsigned pitch)
     }
 }
 
-int compare_tiled_420(FILE *reference, const void *surface, unsigned bytes_per_sample,
-                      struct decode_result *result)
+static int compare_420(FILE *reference, const void *surface, unsigned bytes_per_sample,
+                       bool luma_4row, struct decode_result *result)
 {
     unsigned pitch = TEST_WIDTH * bytes_per_sample;
     uint8_t frame[TEST_NV12_BYTES * bytes_per_sample], expected[sizeof frame];
     if (fread(expected, 1, sizeof expected, reference) != sizeof expected)
         return -EIO;
     unsigned ysize = pitch * TEST_HEIGHT;
-    detile_plane(frame, surface, pitch, TEST_HEIGHT, 8 * bytes_per_sample);
+    if (luma_4row)
+        detile_4row_gob(frame, surface, pitch, TEST_HEIGHT);
+    else
+        detile_plane(frame, surface, pitch, TEST_HEIGHT, 8 * bytes_per_sample);
     const uint8_t *uv = (const uint8_t *)surface + TEST_UV_OFFSET * bytes_per_sample;
-    if (bytes_per_sample == 2)
-        detile_p010_chroma(frame + ysize, uv, pitch);
+    if (luma_4row || bytes_per_sample == 2)
+        detile_4row_gob(frame + ysize, uv, pitch, TEST_HEIGHT / 2);
     else
         detile_plane(frame + ysize, uv, pitch, TEST_HEIGHT / 2, 16);
     for (size_t i = 0; i < sizeof frame; ++i) {
@@ -60,6 +62,18 @@ int compare_tiled_420(FILE *reference, const void *surface, unsigned bytes_per_s
     }
     ++result->frames;
     return 0;
+}
+
+int compare_tiled_420(FILE *reference, const void *surface, unsigned bytes_per_sample,
+                      struct decode_result *result)
+{
+    return compare_420(reference, surface, bytes_per_sample, false, result);
+}
+
+int compare_tiled_420_4row_gob(FILE *reference, const void *surface, unsigned bytes_per_sample,
+                              struct decode_result *result)
+{
+    return compare_420(reference, surface, bytes_per_sample, true, result);
 }
 
 int compare_nv12(FILE *reference, const void *surface, struct decode_result *result)

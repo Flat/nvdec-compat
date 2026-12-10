@@ -8,7 +8,19 @@ enum { TEST_WIDTH = 640, TEST_HEIGHT = 360, TEST_UV_OFFSET = 0x3c000,
 
 struct decode_result {
     unsigned frames;
+    unsigned segment_maps_written, displayed_segment_map_reuses;
+    unsigned displayed_temporal_updates, displayed_chained_temporal_updates;
+    unsigned displayed_restored_frames, displayed_restored_inter_frames;
+    unsigned displayed_superres_frames, displayed_superres_inter_frames;
+    unsigned displayed_grain_frames, displayed_grain_existing, displayed_grain_overlap;
+    uint64_t clean_different;
+    unsigned vp9_inter, vp9_adapted, vp9_loaded_adapted, vp9_existing;
+    unsigned vp9_superframes, vp9_hidden, vp9_existing_hidden;
+    unsigned vp9_segment_writes, vp9_segment_reuses, vp9_segment_temporal;
+    unsigned vp9_tile_grid_displays;
     unsigned types[4];
+    unsigned display_imports;
+    uint64_t display_native_modifier;
     unsigned max_delta;
     uint64_t different;
     const char *step;
@@ -17,9 +29,16 @@ struct decode_result {
 FILE *fixture_open(const char *dir, const char *name);
 int compare_tiled_420(FILE *reference, const void *surface, unsigned bytes_per_sample,
                       struct decode_result *result);
+int compare_tiled_420_4row_gob(FILE *reference, const void *surface, unsigned bytes_per_sample,
+                              struct decode_result *result);
 int compare_nv12(FILE *reference, const void *surface, struct decode_result *result);
 int mpeg2_test(struct channel *c, const char *dir, const char *sample, const char *reference,
                struct decode_result *result);
+int vp9_test(struct channel *c, const char *dir, const char *sample, const char *reference,
+             unsigned depth, bool display, struct decode_result *result);
 int av1_check_plan(const char *dir, unsigned depth);
-int av1_test(struct channel *c, const char *dir, unsigned depth, struct decode_result *result);
+int av1_test_inter(struct channel *c, const char *dir, const char *sample, const char *reference,
+                   const char *clean_reference, unsigned depth, struct decode_result *result);
+int av1_test(struct channel *c, const char *dir, const char *sample, const char *reference,
+             unsigned depth, struct decode_result *result);
 #endif

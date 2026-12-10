@@ -44,8 +44,10 @@
 /src/*.d
 /samples/compat/*.ts
 /samples/compat/*.nv12
-/samples/compat/av1-inter-*.ivf
-/samples/compat/av1-inter-*.raw
+/samples/compat/*.ivf
+/samples/compat/*.raw
+/samples/compat/*.p010
+/samples/compat/*.p012
+/samples/compat/*.setup
 
 /build/
-/samples/compat/*.p010

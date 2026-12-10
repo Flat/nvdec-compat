@@ -19,48 +19,139 @@ enum { MPEG2_SOFTWARE_MAX_DELTA = 6 };
 
 struct codec_case {
     const char *name, *sample, *software_ref, *vdpau_ref;
-    unsigned av1_depth;
+    unsigned depth;
+    bool inter;
+    enum { COVERAGE_NONE, SEGMENTATION_REUSE, SEGMENTATION_TEMPORAL, LOOP_RESTORATION, SUPERRES, FILM_GRAIN_OVERLAP, VP9_KEYFRAME, VP9_INTER, VP9_DISPLAY_ORDER, VP9_SEGMENTATION, VP9_TILE_GRID } coverage;
+    const char *grain_free_ref;
 };
 
 static int run_codec(const nv_ioctl_card_info_t *card, unsigned branch, const char *dir,
-                     const struct codec_case *test, bool vdpau)
+                     const struct codec_case *test, bool vdpau, bool vp9_display)
 {
     struct rm_device rm;
     int rc = rm_open(&rm, card, branch);
     const char *step = rm.step;
     struct channel channel = {0};
     struct decode_result result = {0};
-    bool av1 = !test->sample;
-    unsigned limit = av1 || vdpau ? 0 : MPEG2_SOFTWARE_MAX_DELTA;
+    bool vp9_inter = test->coverage == VP9_INTER || test->coverage == VP9_DISPLAY_ORDER ||
+                     test->coverage == VP9_SEGMENTATION || test->coverage == VP9_TILE_GRID;
+    bool vp9 = test->coverage == VP9_KEYFRAME || vp9_inter;
+    bool av1 = !vp9 && test->depth != 0;
+    unsigned limit = av1 || vp9 || vdpau ? 0 : MPEG2_SOFTWARE_MAX_DELTA;
     if (!rc) {
         rc = channel_open(&channel, &rm, NV2080_ENGINE_TYPE_NVDEC0);
         step = channel.step;
     }
     if (!rc) {
         if (av1) {
-            rc = av1_test(&channel, dir, test->av1_depth, &result);
+            rc = test->inter ?
+                av1_test_inter(&channel, dir, test->sample, test->software_ref,
+                               test->grain_free_ref,
+                               test->depth, &result) :
+                av1_test(&channel, dir, test->sample, test->software_ref, test->depth, &result);
+        } else if (vp9) {
+            rc = vp9_test(&channel, dir, test->sample, test->software_ref,
+                          test->depth, vp9_display, &result);
         } else {
             rc = mpeg2_test(&channel, dir, test->sample,
                             vdpau ? test->vdpau_ref : test->software_ref, &result);
         }
         step = result.step;
     }
-    bool skip = rc == -ENOENT && step && (!strcmp(step, "open fixture") || !strcmp(step, "open AV1 reference") ||
-                        !strcmp(step, "read AV1 keyframe replay inputs") || !strcmp(step, "parse transport stream"));
-    if (!rc && result.max_delta > limit) {
+    bool skip = !vp9_display && rc == -ENOENT && step && (!strcmp(step, "open fixture") || !strcmp(step, "open AV1 reference") ||
+                        !strcmp(step, "prepare AV1 keyframe") || !strcmp(step, "parse transport stream"));
+    if (!rc && (vp9_display ? result.different != 0 : result.max_delta > limit)) {
         rc = -EILSEQ;
         step = "pixel comparison";
     }
+    if (!rc && test->coverage == SEGMENTATION_REUSE &&
+        (!result.segment_maps_written || !result.displayed_segment_map_reuses)) {
+        rc = -EINVAL;
+        step = "verify AV1 segmentation coverage";
+    }
+    if (!rc && test->coverage == SEGMENTATION_TEMPORAL &&
+        !result.displayed_chained_temporal_updates) {
+        rc = -EINVAL;
+        step = "verify chained AV1 temporal segmentation coverage";
+    }
+    if (!rc && test->coverage == LOOP_RESTORATION && !result.displayed_restored_inter_frames) {
+        rc = -EINVAL;
+        step = "verify AV1 inter-frame loop restoration coverage";
+    }
+    if (!rc && test->coverage == SUPERRES && !result.displayed_superres_inter_frames) {
+        rc = -EINVAL;
+        step = "verify AV1 inter-frame super-resolution coverage";
+    }
+    if (!rc && test->grain_free_ref && !result.displayed_grain_existing) {
+        rc = -EINVAL;
+        step = "verify AV1 film grain on a retained reconstruction";
+    }
+    if (!rc && test->coverage == FILM_GRAIN_OVERLAP &&
+        result.displayed_grain_overlap != result.frames) {
+        rc = -EINVAL;
+        step = "verify AV1 film grain overlap on every displayed frame";
+    }
+    if (!rc && vp9_inter && !result.vp9_loaded_adapted) {
+        rc = -EINVAL;
+        step = "verify VP9 inter frame reused adapted probabilities";
+    }
+    if (!rc && test->coverage == VP9_DISPLAY_ORDER &&
+        (!result.vp9_superframes || !result.vp9_hidden || !result.vp9_existing_hidden)) {
+        rc = -EINVAL;
+        step = "verify VP9 superframes and show_existing_frame of hidden pictures";
+    }
+    if (!rc && test->coverage == VP9_SEGMENTATION &&
+        (!result.vp9_segment_writes || !result.vp9_segment_reuses || !result.vp9_segment_temporal)) {
+        rc = -EINVAL;
+        step = "verify VP9 segmentation map writes, reuse and temporal updates";
+    }
+    if (!rc && test->coverage == VP9_TILE_GRID && result.vp9_tile_grid_displays != result.frames) {
+        rc = -EINVAL;
+        step = "verify multiple VP9 tile rows and columns on every display";
+    }
     printf("  %-20s %s", test->name, skip ? "SKIP" : rc ? "FAIL" : "PASS");
     if (result.frames) {
-        printf(" ref=%s frames=%u diff=%" PRIu64 " max-delta=%u",
-               av1 ? "dav1d" : vdpau ? "vdpau" : "ffmpeg", result.frames, result.different, result.max_delta);
-        if (!av1)
+        printf(" ref=%s frames=%u", av1 ? "dav1d" : vp9 ? "libvpx" : vdpau ? "vdpau" : "ffmpeg", result.frames);
+        if (vp9_display)
+            printf(" diff-pixels=%" PRIu64, result.different);
+        else
+            printf(" diff=%" PRIu64 " max-delta=%u", result.different, result.max_delta);
+        if (test->coverage == SEGMENTATION_REUSE)
+            printf(" segment-maps-written=%u displayed-map-reuses=%u",
+                   result.segment_maps_written, result.displayed_segment_map_reuses);
+        if (test->coverage == SEGMENTATION_TEMPORAL)
+            printf(" displayed-temporal-updates=%u chained-updates=%u",
+                   result.displayed_temporal_updates, result.displayed_chained_temporal_updates);
+        if (test->coverage == LOOP_RESTORATION)
+            printf(" restored-frames=%u restored-inter-frames=%u",
+                   result.displayed_restored_frames, result.displayed_restored_inter_frames);
+        if (test->coverage == SUPERRES)
+            printf(" upscaled-frames=%u upscaled-inter-frames=%u",
+                   result.displayed_superres_frames, result.displayed_superres_inter_frames);
+        if (test->grain_free_ref)
+            printf(" grain-frames=%u grain-show-existing=%u grain-overlap=%u grain-free-diff=%" PRIu64,
+                   result.displayed_grain_frames, result.displayed_grain_existing,
+                   result.displayed_grain_overlap, result.clean_different);
+        if (vp9_inter)
+            printf(" inter=%u adapted=%u reused=%u show-existing=%u", result.vp9_inter,
+                   result.vp9_adapted, result.vp9_loaded_adapted, result.vp9_existing);
+        if (test->coverage == VP9_DISPLAY_ORDER)
+            printf(" superframes=%u hidden=%u show-existing-hidden=%u", result.vp9_superframes,
+                   result.vp9_hidden, result.vp9_existing_hidden);
+        if (test->coverage == VP9_SEGMENTATION)
+            printf(" segment-maps-written=%u map-reuses=%u temporal-updates=%u", result.vp9_segment_writes,
+                   result.vp9_segment_reuses, result.vp9_segment_temporal);
+        if (test->coverage == VP9_TILE_GRID)
+            printf(" tile-grid-displays=%u", result.vp9_tile_grid_displays);
+        if (vp9_display)
+            printf(" egl-imports=%u view=R8:linear modifier=0x0 kms-modifier=0x%016" PRIx64,
+                   result.display_imports, result.display_native_modifier);
+        if (!av1 && !vp9)
             printf(" I/P/B=%u/%u/%u limit=%u", result.types[1], result.types[2],
                    result.types[3], limit);
     }
     if (rc)
-        printf(" (%s: %s)", step ? step : "setup", rc == -EILSEQ ? "delta exceeded" : rm_error(rc));
+        printf(" (%s: %s)", step ? step : "setup", rc == -EILSEQ ? "pixel mismatch" : rm_error(rc));
     if (rc == -ETIMEDOUT && channel.errnote.ptr) {
         const volatile uint32_t *note = channel.errnote.ptr;
         printf(" notifier=%08x/%08x/%08x/%08x", note[0], note[1], note[2], note[3]);
@@ -87,12 +178,12 @@ static bool supported(const struct gpu_info *gpu, const char *version)
 
 static void usage(const char *app)
 {
-    printf("Usage: %s [--info-only] [--samples DIR] [--minor N] [--vdpau-reference] [--trace-vdpau INPUT ARCHIVE.tar.gz]\n", app);
+    printf("Usage: %s [--info-only] [--samples DIR] [--minor N] [--vdpau-reference] [--vp9-display] [--trace-vdpau INPUT ARCHIVE.tar.gz]\n", app);
 }
 
 struct report_options {
     const char *dir;
-    bool info_only, vdpau;
+    bool info_only, vdpau, vp9_display;
     long minor;
 };
 
@@ -144,13 +235,30 @@ static int run_report(void *context)
                 printf("  suite SKIP (%s)\n", info_only ? "info only" : "unverified driver/GPU/classes");
             } else {
                 static const struct codec_case cases[] = {
-                    { "MPEG-2 I/P", "mpeg2-ip.ts", "mpeg2-ip.nv12", "mpeg2-ip.vdpau.nv12", 0 },
-                    { "MPEG-2 I/P/B", "mpeg2-ipb.ts", "mpeg2-ipb.nv12", "mpeg2-ipb.vdpau.nv12", 0 },
-                    { .name = "AV1 8-bit key replay", .av1_depth = 8 },
-                    { .name = "AV1 10-bit key replay", .av1_depth = 10 },
+                    { "MPEG-2 I/P", "mpeg2-ip.ts", "mpeg2-ip.nv12", "mpeg2-ip.vdpau.nv12", 0, false, COVERAGE_NONE, NULL },
+                    { "MPEG-2 I/P/B", "mpeg2-ipb.ts", "mpeg2-ipb.nv12", "mpeg2-ipb.vdpau.nv12", 0, false, COVERAGE_NONE, NULL },
+                    { "AV1 8-bit keyframe", "av1-key.ivf", "av1-key.nv12", NULL, 8, false, COVERAGE_NONE, NULL },
+                    { "AV1 10-bit keyframe", "av1-key-10bit.ivf", "av1-key-10bit.p010", NULL, 10, false, COVERAGE_NONE, NULL },
+                    { "AV1 10-bit key q3", "av1-key-10bit-q3.ivf", "av1-key-10bit-q3.p010", NULL, 10, false, COVERAGE_NONE, NULL },
+                    { "AV1 8-bit moving", "av1-inter-8bit.ivf", "av1-inter-8bit.raw", NULL, 8, true, COVERAGE_NONE, NULL },
+                    { "AV1 10-bit moving", "av1-inter-10bit.ivf", "av1-inter-10bit.raw", NULL, 10, true, COVERAGE_NONE, NULL },
+                    { "AV1 segmentation", "av1-segmentation.ivf", "av1-segmentation.raw", NULL, 8, true, SEGMENTATION_REUSE, NULL },
+                    { "AV1 temporal seg", "av1-segmentation-temporal.ivf", "av1-segmentation-temporal.raw", NULL, 8, true, SEGMENTATION_TEMPORAL, NULL },
+                    { "AV1 loop restoration", "av1-restoration.ivf", "av1-restoration.raw", NULL, 8, true, LOOP_RESTORATION, NULL },
+                    { "AV1 super-resolution", "av1-superres.ivf", "av1-superres.raw", NULL, 8, true, SUPERRES, NULL },
+                    { "AV1 film grain", "av1-grain.ivf", "av1-grain.raw", NULL, 8, true, COVERAGE_NONE, "av1-grain-clean.raw" },
+                    { "AV1 10-bit grain", "av1-grain-10bit.ivf", "av1-grain-10bit.raw", NULL, 10, true, FILM_GRAIN_OVERLAP, "av1-grain-10bit-clean.raw" },
+                    { "VP9 8-bit keyframe", "vp9-key.ivf", "vp9-key.nv12", NULL, 8, false, VP9_KEYFRAME, NULL },
+                    { "VP9 8-bit moving", "vp9-inter.ivf", "vp9-inter.nv12", NULL, 8, true, VP9_INTER, NULL },
+                    { "VP9 display order", "vp9-display-order.ivf", "vp9-display-order.nv12",NULL, 8, true, VP9_DISPLAY_ORDER, NULL },
+                    { "VP9 segmentation", "vp9-segmentation.ivf", "vp9-segmentation.nv12", NULL, 8, true, VP9_SEGMENTATION, NULL },
+                    { "VP9 multi-tile", "vp9-tiles.ivf", "vp9-tiles.nv12", NULL, 8, true, VP9_TILE_GRID, NULL },
+                    { "VP9 10-bit moving", "vp9-inter-10bit.ivf", "vp9-inter-10bit.p010", NULL, 10, true, VP9_INTER, NULL },
+                    { "VP9 12-bit moving", "vp9-inter-12bit.ivf", "vp9-inter-12bit.p012", NULL, 12, true, VP9_INTER, NULL },
                 };
                 for (size_t j = 0; j < sizeof cases / sizeof *cases; ++j)
-                    failures += run_codec(card, branch, dir, &cases[j], vdpau);
+                    failures += run_codec(card, branch, dir, &cases[j], vdpau,
+                                          options->vp9_display && cases[j].coverage == VP9_INTER);
                 for (unsigned depth = 8; depth <= 10; depth += 2) {
                     int plan_rc = av1_check_plan(dir, depth);
                     if (plan_rc)
@@ -158,7 +266,6 @@ static int run_report(void *context)
                                plan_rc == -ENOENT ? "SKIP" : "FAIL", rm_error(plan_rc));
                     failures += plan_rc && plan_rc != -ENOENT;
                 }
-                puts("  AV1 inter            SKIP (native descriptors pending)");
                 failures += dmabuf_tests(&rm);
             }
         }
@@ -177,6 +284,8 @@ int main(int argc, char **argv)
             options.info_only = true;
         else if (!strcmp(argv[i], "--vdpau-reference"))
             options.vdpau = true;
+        else if (!strcmp(argv[i], "--vp9-display"))
+            options.vp9_display = true;
         else if (!strcmp(argv[i], "--samples") && i + 1 < argc)
             options.dir = argv[++i];
         else if (!strcmp(argv[i], "--minor") && i + 1 < argc) {
