@@ -34,7 +34,7 @@ Resolve LAST, GOLDEN and ALTREF through the eight VP9 refresh slots before submi
 
 After the NVDEC fence, use the coefficient, mode and motion-vector counts for backward adaptation on pictures that refresh their frame context with frame-parallel decoding disabled. Adapt from the pre-header probabilities. For keyframes, retain the compressed-header changes to non-coefficient tables alongside the adapted coefficients. A frame-parallel refresh saves the working probabilities without backward adaptation. The 20 probability tables captured from the moving fixture matched the generated inputs byte for byte. [VP9 specification, section 8.4](https://storage.googleapis.com/downloads.webmproject.org/docs/vp9/vp9-bitstream-specification-v0.7-20170222-draft.pdf)
 
-All 24 displayed frames in `vp9-inter.ivf` match libvpx byte for byte in display order. The stream contains two keyframes and 22 inter pictures. The suite checks that an inter picture loads a context changed by GPU counts. This fixture displays each coded picture directly. The separate `vp9-display-order.ivf` fixture uses two-pass libvpx encoding with hierarchical ALTREF. It contains four multi-picture superframes and eight hidden pictures. Eight `show_existing_frame` events each display a retained hidden reconstruction without a new decode submission. The other 16 displays come directly from coded pictures. All 24 displayed NV12 frames matched libvpx byte for byte on the tested RTX 5070 and driver 615.78.08. The suite requires a superframe, a hidden picture and a redisplay of a hidden reconstruction. Additional tile layouts, intra-only pictures, other frame context indices, and DMA-BUF import remain open. [Codec coverage matrix](nvdec-codec-coverage.md#vp9)
+All 24 displayed frames in `vp9-inter.ivf` match libvpx byte for byte in display order. The stream contains two keyframes and 22 inter pictures. The suite checks that an inter picture loads a context changed by GPU counts. This fixture displays each coded picture directly. The separate `vp9-display-order.ivf` fixture uses two-pass libvpx encoding with hierarchical ALTREF. It contains four multi-picture superframes and eight hidden pictures. Eight `show_existing_frame` events each display a retained hidden reconstruction without a new decode submission. The other 16 displays come directly from coded pictures. All 24 displayed NV12 frames matched libvpx byte for byte on the tested RTX 5070 and driver 615.78.08. The suite requires a superframe, a hidden picture and a redisplay of a hidden reconstruction. Additional tile layouts, intra-only pictures and other frame context indices remain open. [Codec coverage matrix](nvdec-codec-coverage.md#vp9)
 
 
 ## Segmentation
@@ -79,3 +79,150 @@ The verified renderer wraps the existing RM allocation as a pitched byte view an
 | VP9 12-bit P012 | R8, linear | 24 | 0 |
 
 Verified on the RTX 5070 with driver 615.78.08. This is a shader-based display path. Direct scanout and native YUV sampling with a matching block-linear modifier still need verification.
+
+## Native VP9 DMA-BUF layout investigation
+
+```sh
+make nvdec_compat compat-samples
+./build/nvdec_compat --vp9-native-display
+```
+
+This probe exports the original NVDEC reconstruction and tries a composed NV12, P010 or P012 EGL import. The same VRAM allocation serves as NVDEC output and as a prediction reference. EGL samples it through a standard external texture. The probe compares the render against an EGL import of the linear libvpx reference and returns failure on pixel differences. It allocates no converted video surface.
+
+### What the export describes
+
+A DMA-BUF FD identifies the allocation. The client also needs the FourCC, pitches, offsets and modifier. The probe exports one RM memory object to an NVIDIA control FD, wraps that allocation as block-linear memory with NVKMS and exports the GEM handle as a PRIME FD. That FD goes into both plane descriptors. The NVKMS wrapper takes the pitch in 64-byte blocks and the block height as the log2 of the number of GOBs. The EGL modifier is built separately from the device capabilities in `DRM_IOCTL_NVIDIA_GET_DEV_INFO_575` and the chosen block height. Those capabilities describe the device’s generic layout and do not measure the decoded allocation. [Export implementation](../src/dmabuf.c) [DRM modifier fields](https://github.com/torvalds/linux/blob/master/include/uapi/drm/drm_fourcc.h)
+
+| FourCC | Storage bits per component | Pitch of both planes | Luma offset | UV offset |
+| --- | ---: | ---: | ---: | ---: |
+| NV12 | 8 | 640 bytes | 0 | `0x3c000` |
+| P010 | 16 | 1,280 bytes | 0 | `0x78000` |
+| P012 | 16 | 1,280 bytes | 0 | `0x78000` |
+
+Both VP9 planes have 64-byte-wide, 8-row GOBs. With KBL, a GOB groups four consecutive 16-byte rows at a time. Increasing `gob_height` changes how many GOBs are stacked in each block. The raw DMA-BUF comparison matched all 72 displayed frames at each of the first three settings when its address calculation used the corresponding block height. P010 and P012 retain the high-bit alignment specified by their FourCCs. [VP9 firmware descriptor](../open-gpu-doc/classes/video/nvdec_drv.h#L579)
+
+| NVDEC `gob_height` | GOBs per block | Rows per block | Generic KMS modifier on RTX 5070 | Composed native EGL test |
+| ---: | ---: | ---: | --- | --- |
+| 0 | 2 | 16 | `0x0300000000606011` | Imports with pixel differences |
+| 1 | 4 | 32 | `0x0300000000606012` | Same pixel differences |
+| 2 | 8 | 64 | `0x0300000000606013` | Same pixel differences |
+| 3 | 16 | 128 | `0x0300000000606014` | Import rejected with the test allocation |
+| 4 | 32 | 256 | `0x0300000000606015` | Import rejected with the test allocation |
+
+The test fixtures use fixed-size allocations and plane offsets. The larger block heights need larger padding and may need different plane offsets. Their rejection does not establish that EGL lacks support for those heights. A luma-only EGL import with a mismatched block height scrambled the ordering of entire GOBs, in addition to the wrong ordering within a GOB.
+
+### Where EGL and NVDEC disagree
+
+The luma-only test imported the original FD as R8 for NV12 or R16 for P010 and P012, with the native block-linear modifier and luma offset zero. High-entropy VP9 keyframes made it possible to identify the read coordinates by comparing the sample values across every GOB. Within one GOB, the following coordinate-bit maps reproduced every sampled luma pixel. Each row shows where each EGL coordinate bit ends up in the decoded picture. The horizontal coordinate is in **samples**, so GOB width is 64 samples for R8 and 32 for R16.
+
+| EGL view | EGL horizontal bits, low to high | EGL vertical bits, low to high |
+| --- | --- | --- |
+| R8 | x0 → x0, x1 → x1, x2 → x2, x3 → x4, x4 → y2, x5 → x5 | y0 → x3, y1 → y0, y2 → y1 |
+| R16 | x0 → x0, x1 → x1, x2 → x2, x3 → y2, x4 → x4 | y0 → y0, y1 → y1, y2 → x3 |
+
+The mismatch is therefore present before chroma lookup or YUV-to-RGB conversion. Matching pitches, offsets, and block heights leaves this bit permutation intact. EGL advertises sector layout 1 for all three native FourCCs at the tested generic kind. It rejected the uncompressed Blackwell sector-layout alternatives 2 and 3 with `EGL_BAD_PARAMETER`. The measured permutations establish the effective luma layout difference. They do not establish which firmware or hardware subfield could change it. [EGL modifier import and enumeration](https://registry.khronos.org/EGL/extensions/EXT/EGL_EXT_image_dma_buf_import_modifiers.txt)
+
+| Option varied | Observed effect |
+| --- | --- |
+| NVDEC `tileformat` | TBL and Tile16x16 changed the decoded byte order. The tested generic block-linear and linear imports still mismatched. |
+| RM `ATTR_FORMAT` | Pitch and block-linear VRAM allocation attributes yielded the same native EGL pixel mismatch with KBL. Neither made KBL output linear. |
+| RM `NVOS46_FLAGS_PAGE_KIND_OVERRIDE` | Explicit pitch kind `0x00` and generic kind `0x06` yielded the same native EGL pixel mismatch. |
+| NVKMS wrapping | Changing the wrapper between pitch and block-linear, or changing `genericMemory`, did not repair the mismatch for the same advertised EGL modifier. |
+| Direct RM DMA-BUF FD | EGL rejected the VRAM FD from `NV_ESC_EXPORT_TO_DMABUF_FD` with `EGL_BAD_ALLOC` in this test. The NVKMS/PRIME FD imported successfully. |
+
+On the RTX 5070 with driver 615.78.08, the direct probe with KBL and two GOBs per block completed 24 displayed frames at each depth. Native EGL RGB differed in 1,495,326 NV12 pixels, 597,106 P010 pixels and 634,002 P012 pixels across their respective sequences. There is no verified native modifier for publishing these original VP9 allocations to a VA-API client. The R8 byte view remains a diagnostic for checking the reconstruction at full sample precision.
+
+### Separate NV12 EGL plane imports
+
+A lossless 640×360 VP9 keyframe with pseudorandom Y, U and V samples was decoded directly into the usual KBL allocation. Each EGL image used the same original PRIME FD and the same 640-byte pitch. R8 used offset zero and dimensions 640×360. RG88 and R16 both used offset `0x3c000` and dimensions 320×180. RG88 returned the two chroma bytes in its sampled red and green channels. For the R16 cross-check, the shader recovered the two bytes from the normalized red channel. GR88 was unavailable on this EGL driver.
+
+With generic sector layout 1 and two GOBs per block, the following equations map EGL's requested coordinates to the VP9 sample coordinates it returned. Coordinates are local to one GOB, with bits numbered from zero. On Y, `x` counts luma samples. On UV, `x` counts interleaved pairs.
+
+```text
+Y  x' = (x & 0x27) | ((x & 0x08) << 1) | ((y & 1) << 3)
+   y' = ((y & 6) >> 1) | ((x & 0x10) >> 2)
+
+UV x' = (x & 0x17) | ((y & 4) << 1)
+   y' = (y & 3) | ((x & 8) >> 1)
+```
+
+The equations reproduced all 230,400 R8 texels and all 57,600 UV pairs in each of the RG88 and R16 imports, including the UV padding reads. The UV equation swaps horizontal bit 3 and vertical bit 2. It confirms directly that the bottom green pattern can occur in an isolated UV import with luma entirely outside the sample path.
+
+| Sector layout | Modifier with `h=1`, `g=2`, `k=0x06`, `c=0` | R8 | RG88 / R16 |
+| ---: | --- | --- | --- |
+| 0 | `0x0300000000206011` | Rejected | Rejected |
+| 1 | `0x0300000000606011` | Imports with the Y permutation | Imports with the UV permutation |
+| 2 | `0x0300000004206011` | Rejected | Rejected |
+| 3 | `0x0300000004606011` | Rejected | Rejected |
+
+All rejections in the table returned `EGL_BAD_PARAMETER`. The EGL modifier query advertised sector 1 at this generic page kind for R8, RG88 and R16. Neither plane has a verified as-is import using the tested uncompressed sector settings. GPU and driver match the composed NV12 test above.
+
+### Matching the VA-API export modifier
+
+The logged string `0x300000000606014d` has vendor byte `0x30` if taken literally. With the trailing `d` removed, `0x0300000000606014` is a valid NVIDIA modifier. It differs from the prototype's `0x0300000000606011` only in block height (16 GOBs instead of 2).
+
+A temporary build set NVDEC's picture-wide `gob_height=3`, used 128-row blocks in NVKMS and EGL, and padded the Y and UV allocations to 384 and 256 rows. The raw view matched all 72 libvpx frames. Native EGL accepted the padded reconstruction exports with the 16-GOB modifier, with exactly the same mismatch counts as the 2-GOB case at all three depths. The fixed-size synthetic allocations in the temporary build still failed at that height. They had not received the larger padding.
+
+The ordinary direct VA-API resolve path populates the exported backing image through a CUDA copy from the mapped CUVID output. Its advertised modifier describes that backing image. [Direct export copy](../nvidia-vaapi-driver/src/direct/direct-export-buf.c#L1073)
+
+### Power-of-two pitch check
+
+At 640 pixels wide, each NV12 row is 640 bytes in both planes, exactly ten 64-byte GOB columns. The 320 chroma samples are two-byte UV pairs. P010 and P012 use 1,280 bytes per row, exactly twenty columns. The partial GOB relevant to the green pattern is at the bottom of the chroma plane.
+
+A temporary build kept the stream and visible size at 640×360 and set NVDEC's destination and reference strides to 1,024 samples. It adjusted the allocation lengths, UV offsets, NVKMS pitch, EGL pitch and reference row padding accordingly. All 72 frames matched libvpx through the raw byte comparison, with byte pitches of 1,024 for NV12 and 2,048 for P010/P012. Native EGL rendered more than 5.2 million differing RGB pixels per fixture when imported at width 640. Importing at width 1,024 and sampling only the first 640 pixels restored the exact original mismatch counts (1,495,326, 597,106 and 634,002). The result suggests that this native import depends on EGL image width in addition to the stated pitch. Power-of-two padding leaves the intra-GOB mismatch intact.
+
+### Composed NV12 with different plane modifiers
+
+A separate experiment kept luma at `0x0300000000606011` and passed an independent modifier through the EGL plane 1 attributes. The first pass shared one DMA-BUF with UV at `0x3c000`. The second allocated separate Y and UV VRAM objects, used their GPU addresses directly for the destination and all prediction references, and imported both DMA-BUFs at offset zero. For the split allocations, NVKMS wrapped the UV object using the same block height advertised in its EGL modifier. There was no conversion or copy of the decoded planes.
+
+| EGL chroma `h` | GOBs per block | Shared DMA-BUF | Separate DMA-BUFs |
+| ---: | ---: | ---: | ---: |
+| 0 | 1 | 4,718,977 | 4,718,977 |
+| 1 | 2 | 1,495,326 | 1,495,326 |
+| 2 | 4 | 4,760,851 | 4,760,851 |
+| 3 | 8 | 4,832,925 | 4,832,925 |
+| 4 | 16 | EGL rejected | 4,967,271 |
+| 5 | 32 | EGL rejected | 5,009,283 |
+
+Counts are differing RGB pixels summed across all 24 displayed NV12 frames, compared against native EGL sampling of the linear libvpx reference. The table uses sector layout 1 for both planes. Changing only chroma to sector layout 0, 2 or 3 was rejected with `EGL_BAD_PARAMETER` at every tested height, for both allocation modes.
+
+The tested VP9 firmware descriptor has one picture-wide `gob_height` field. It remained at zero, which produced two-GOB blocks in both planes in the raw comparison. The sweep varied how EGL interpreted UV and, for a separate UV object, how NVKMS wrapped it. No separate chroma block-height control was identified in the VP9 descriptor. Mixed EGL modifiers are accepted for several configurations, but the matching block height still has the fewest errors and the intra-GOB problem remains.
+
+### Green blocks at the bottom of NV12
+
+The frame 0 capture has nonzero chroma samples across UV rows 176–179 and zero-filled padding across rows 180–191. The last visible UV GOB covers rows 176–183. Its upper four rows contain valid chroma, and its lower four rows contain padding.
+
+The native EGL screenshot shows alternating 16-pixel-wide strips in the bottom eight luma rows. In the affected strips, every pixel is green and differs from the reference. Each interleaved NV12 UV pair is a 16-bit element and covers two luma pixels horizontally. Applying the measured R16 permutation, which swaps horizontal coordinate bit 3 with vertical bit 2 within the GOB, predicts that every other group of eight UV pairs lands in padding. This accounts for the observed 16×8 luma pattern. The screenshot and raw dump support an intra-GOB address mismatch that crosses into padding. They provide no evidence that the plane base offset is wrong.
+
+### VP9 descriptor candidates for native EGL layout
+
+The HEVC trace uses `reserved6` at descriptor byte `0x71` to select a layout that EGL imports correctly. The closest identified VP9 candidate on CFB0 is `reserved1[2]` at byte `0x43`. Its captured values for NV12, P010 and P012 are `0x00`, `0x03` and `0x06`. The public VP9 header does not define the bits in this byte. [VP9 descriptor](../open-gpu-doc/classes/video/nvdec_drv.h#L603) [HEVC comparison](hevc-nvdec.md#verification)
+
+| Field tested | Outcome against native EGL rendering of libvpx |
+| --- | --- |
+| `reserverd_surface_format`, values 0–7 | No change to the mismatch counts at any depth |
+| `reserved1[0]` and `reserved1[1]`, individual bits and values 3 and 9 | No change to the mismatch counts |
+| `reserved1[2]` OR `0x10` or `0x20` | Initial sweeps completed with zero RGB differences on the final 23 of 24 pictures at each depth, including the second keyframe. The first picture mismatched. Repeat experiments sometimes rejected the first P picture with firmware error status 11. |
+| `reserved1[2]` with the candidate bits set only on the first picture | The entire sequence retained the original native EGL mismatch counts. |
+
+The first NV12 allocation dumped through the R8 view was byte-for-byte identical with `0x10` added and with the unmodified byte. Its visible samples matched the libvpx frame under the original four-row map. Changing first-picture flags, reference bindings, the descriptor extension byte or import timing did not produce a verified native result from the first frame. The candidate bits are evidence of a format-sensitive firmware path, with no verified zero-copy configuration for the whole stream. The production descriptor continues to use the captured values.
+
+## CUVID mapped output
+
+A batch GDB trace of `libnvcuvid.so.615.78.08` on the RTX 5070 showed one CUDA kernel launch inside every observed `cuvidMapVideoFrame64` call for each 640×360 moving fixture. The first two kernel arguments were device pointers to the source planes. They changed with the picture index. The third pointer was the address returned by the map call and was reused across sequential maps.
+
+| VP9 depth | CUDA kernel in the map call | Source UV pointer minus Y pointer | Mapped pitch |
+| --- | --- | ---: | ---: |
+| 8 | `ConvertNV12BLtoNV12` | `0x3c000` | 1,024 bytes |
+| 10 | `ConvertP016BLtoP016` | `0x78000` | 1,536 bytes |
+| 12 | `ConvertP016BLtoP016` | `0x78000` | 1,536 bytes |
+
+The source plane separations match those of the direct NVDEC fixtures. CUVID's pitch-linear pointer comes from a separate, reusable output allocation. The CUDA launch is inside CUVID, before any transfer by FFmpeg. With the full streams, all 24 mapped frames per depth matched the libvpx reference bytes. The 12-bit comparison used CUVID's P016 container directly, with the same high-bit-aligned bytes as the P012 reference.
+
+To reproduce, trace `cuModuleGetFunction`, `cuvidMapVideoFrame64` and `cuLaunchKernel` while running FFmpeg with `-c:v vp9_cuvid` on the moving IVF fixtures. Correlate the CUDA function handle with its registered symbol name and compare the first three kernel arguments with the map return pointer and pitch. This measured the conventional map API. NVIDIA documents separately registered opaque block-linear CUDA arrays, whose direct output path was outside this test. [NVIDIA NVDEC programming guide](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.1/nvdec-video-decoder-api-prog-guide/index.html#nvdec-direct-output-to-block-linear-cuda-arrays)
+
+### Comparison with progressive MPEG-2
+
+The same single 640×360 `testsrc2` source frame was encoded as progressive MPEG-2 and lossless VP9. On driver 615.78.08, `cuvidMapVideoFrame64` dispatched `ConvertNV24toNV12` for MPEG-2 with a `64×1×1` CUDA block, and `ConvertNV12BLtoNV12` for VP9 with a `64×2×1` block. Both grids were `3×90×1`. Both launches received separate Y and UV device addresses with a separation of `0x3c000`, and both returned their third argument as a pitch-linear NV12 pointer with 1,024-byte pitch. Each map made one observed kernel launch.
+
+The kernel-only dumps of the same two encodings have the same 640-byte source pitch and block geometry. Within a GOB, MPEG-2 stores eight consecutive rows of each 8-byte luma group and each 16-byte UV group. VP9 stores groups of four 16-byte rows for both planes. Applying the other codec's detiler produced large pixel differences against each stream's own software reference. An embedded SM90 build of the CUVID kernels also shows distinct global-load address calculations. The running Blackwell kernels' full address arithmetic was not independently reconstructed from machine code. The MPEG-2 kernel's name does not establish a packed NV24/4:4:4 source format. [MPEG-2 CUVID trace](mpeg2-nvdec.md#cuvid-map-conversion-and-reference-lifetime)

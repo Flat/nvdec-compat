@@ -34,8 +34,16 @@ int compare_tiled_420_4row_gob(FILE *reference, const void *surface, unsigned by
 int compare_nv12(FILE *reference, const void *surface, struct decode_result *result);
 int mpeg2_test(struct channel *c, const char *dir, const char *sample, const char *reference,
                struct decode_result *result);
+int vc1_test(struct channel *channel, const char *dir, const char *sample, const char *reference,
+             struct decode_result *result);
+int hevc_test(struct channel *channel, const char *dir, const char *sample, const char *reference,
+              struct decode_result *result);
+int h264_test(struct channel *channel, const char *dir, const char *sample, const char *reference,
+              struct decode_result *result);
+int vp8_test(struct channel *channel, const char *dir, const char *sample, const char *reference,
+             struct decode_result *result);
 int vp9_test(struct channel *c, const char *dir, const char *sample, const char *reference,
-             unsigned depth, bool display, struct decode_result *result);
+             unsigned depth, bool display, bool native_display, bool show_mismatch, struct decode_result *result);
 int av1_check_plan(const char *dir, unsigned depth);
 int av1_test_inter(struct channel *c, const char *dir, const char *sample, const char *reference,
                    const char *clean_reference, unsigned depth, struct decode_result *result);

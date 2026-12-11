@@ -158,14 +158,17 @@ static bool probe_egl(EGLDisplay display, const struct image_format *format, int
     EGLBoolean external[256];
     EGLint count = 0;
     bool advertised = false, external_only = false;
-    if (query(display, format->fourcc, 256, mods, external, &count))
+    if (query(display, format->fourcc, 256, mods, external, &count)) {
+        //for (EGLint i = 0; i < count; ++i) {
+        //    printf("Got supported DMA-BUF modifier: %lx\n", mods[i]);
+        //}
         for (EGLint i = 0; i < count; ++i)
             if (mods[i] == modifier) {
                 advertised = true;
                 external_only = external[i];
                 break;
             }
-
+    }
     static const EGLint keys[3][5] = {
         { EGL_DMA_BUF_PLANE0_FD_EXT, EGL_DMA_BUF_PLANE0_OFFSET_EXT, EGL_DMA_BUF_PLANE0_PITCH_EXT,
           EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT },

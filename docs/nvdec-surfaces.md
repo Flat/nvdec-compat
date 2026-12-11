@@ -9,12 +9,12 @@ NVIDIA documents six direct block-linear CUDA array formats and sizes the regist
 | MPEG-1 | 4:2:0 | 8 | NV12 | `NV12_Opaque` |
 | MPEG-2 | 4:2:0 | 8 | NV12 | `NV12_Opaque`. Kernel-only NV12 decode, references and DMA-BUF import verified |
 | MPEG-4 Part 2 | 4:2:0 | 8 | NV12 | `NV12_Opaque` |
-| VC-1 | 4:2:0 | 8 | NV12 | `NV12_Opaque` |
-| VP8 | 4:2:0 | 8 | NV12 | `NV12_Opaque` |
-| H.264 AVC Baseline/Main/High | 4:2:0 | 8 | NV12 | `NV12_Opaque` |
+| VC-1 | 4:2:0 | 8 | NV12 | `NV12_Opaque`. Direct progressive Advanced Profile decode, prediction and EGL import verified |
+| VP8 | 4:2:0 | 8 | NV12 | `NV12_Opaque`. Direct version 0 decode, reference reads and native NV12 EGL import verified |
+| H.264 AVC Baseline/Main/High | 4:2:0 | 8 | NV12 | `NV12_Opaque`. Direct NV12 decode, prediction and EGL import verified for progressive Constrained Baseline I/P |
 | H.264 AVC High 10 | 4:2:0 | 10 | P010 or P016 | `P016_Opaque` |
 | H.264 AVC High 4:2:2 | 4:2:2 | 8 / 10 | NV16 / P210 | `NV16_Opaque` / `P216_Opaque` |
-| HEVC Main/Main 10/Main 12 | 4:2:0 | 8 / 10 / 12 | NV12 / P010 / P012, or P016 for 10/12 | `NV12_Opaque` / `P016_Opaque` / `P016_Opaque` |
+| HEVC Main/Main 10/Main 12 | 4:2:0 | 8 / 10 / 12 | NV12 / P010 / P012, or P016 for 10/12 | `NV12_Opaque` / `P016_Opaque` / `P016_Opaque` · Direct Main 8-bit NV12 decode, reference reads and EGL import verified |
 | HEVC 4:2:2 profiles | 4:2:2 | 8 / 10 / 12 | NV16 / P210 / 16-bit Y + UV planes | `NV16_Opaque` / `P216_Opaque` / `P216_Opaque` |
 | HEVC 4:4:4 profiles | 4:4:4 | 8 / 10 / 12 | YUV444 / S410 / S412, or S416 for 10/12 | `YUV444_Opaque` / `YUV444_16Bit_Opaque` / `YUV444_16Bit_Opaque` |
 | VP9 profiles 0 and 2 | 4:2:0 | 8 / 10 / 12 | NV12 / P010 / P012, or P016 for 10/12 | `NV12_Opaque` / `P016_Opaque` / `P016_Opaque` |
@@ -32,7 +32,7 @@ The opaque names omit the SDK's `cudaVideoSurfaceFormat_` prefix. The export for
 
 The checked-in firmware headers show a common picture-level `tileFormat`/`tileformat` and `gob_height` pattern for MPEG-2, MPEG-4, VC-1, H.264, HEVC, VP8 and VP9, with TBL, KBL and Tile16x16 selector comments. AV1 lists TBL and KBL. These fields are useful for tracing a shared reconstruction layout. The headers provide no per-codec modifier matrix, and the older HEVC descriptor even comments its chroma field as 4:2:0. Blackwell 4:2:2 and 4:4:4 need the actual firmware parameter blocks and plane addressing used by the driver. [Firmware picture structs](../open-gpu-doc/classes/video/nvdec_drv.h)
 
-The kernel-only prototype verifies progressive MPEG-2 on the RTX 5070 with KBL, `gob_height=0`, and the uncompressed modifier `DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(0, 1, 2, 6, 1)`. The same VRAM surfaces serve as decode targets, prediction references and EGL-imported DMA-BUFs. The exact modifier has only been verified for the tested layout. VP9 at 8/10/12 bits shares decode/reference VRAM with an EGL-imported R8 byte view. The GLES shader interprets the tiled bytes directly. Native VP9 YUV imports with the generic block-linear modifier differed from the reference, so the shader path uses a linear modifier for its byte view. [VP9 DMA-BUF rendering](vp9-nvdec.md#zero-copy-dma-buf-rendering) [MPEG-2 implementation and results](mpeg2-nvdec.md)
+The kernel-only prototype verifies progressive MPEG-2 on the RTX 5070 with KBL, `gob_height=0`, and the uncompressed modifier `DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(0, 1, 2, 6, 1)`. The same VRAM surfaces serve as decode targets, prediction references and EGL-imported DMA-BUFs. The exact modifier has only been verified for the tested layout. VP9 at 8/10/12 bits shares decode/reference VRAM with an EGL-imported R8 byte view. The GLES shader interprets the tiled bytes directly. Native VP9 YUV imports with the generic block-linear modifier differed from the reference. EGL uses a different intra-GOB order for 8- and 16-bit luma. [VP9 DMA-BUF rendering](vp9-nvdec.md#zero-copy-dma-buf-rendering) [Native EGL sampling](vp9-nvdec.md#native-vp9-dma-buf-layout-investigation) [MPEG-2 implementation and results](mpeg2-nvdec.md)
 
 A DMA-BUF descriptor needs offsets, pitches and a modifier that describe the allocation exactly. The consumer must support that FourCC/modifier pair. In particular:
 

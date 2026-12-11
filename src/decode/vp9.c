@@ -151,10 +151,11 @@ static int prepare_picture(struct vp9_run *run, const GstVp9FrameHdr *header, co
     *desc = (nvdec_vp9_pic_s){
         .stream_len = bytes,
         .tileformat = 1, /* KBL */
+        .gob_height = 0,
+        .reserved1 = { 0, 0, run->surface_selector },
         .Vp9BsdCtrlOffset = BSD_CONTROL_OFFSET,
         .width = header->width, .height = header->height,
         .framestride = { TEST_WIDTH, TEST_WIDTH }, /* Pitch in samples on this ABI. */
-        .reserved1 = { 0, 0, run->surface_selector },
         .keyFrame = header->frame_type == GST_VP9_KEY_FRAME,
         .prevIsKeyFrame = run->previous_key,
         .prevShowFrame = run->previous_show,
@@ -442,7 +443,7 @@ static int decode_ivf(struct vp9_run *run, FILE *input)
 
 #define CHECK(expr, what) do { result->step = (what); rc = (expr); if (rc) goto done; } while (0)
 int vp9_test(struct channel *channel, const char *dir, const char *sample, const char *reference,
-             unsigned depth, bool display, struct decode_result *result)
+             unsigned depth, bool display, bool native_display, bool show_mismatch, struct decode_result *result)
 {
     struct vp9_run run = { .channel = channel, .result = result, .depth = depth };
     switch (depth) {
@@ -472,8 +473,9 @@ int vp9_test(struct channel *channel, const char *dir, const char *sample, const
     memset(run.scratch.ptr, 0, SCRATCH_BYTES);
     CHECK(channel_map(channel, H_SCRATCH, SCRATCH_BYTES, DMA_4KB | DMA_COHERENT, &run.scratch_va), "map VP9 scratch");
     if (display)
-        CHECK(dmabuf_display_open(&run.display, channel, depth, MAX_RECONSTRUCTIONS, run.surface_bytes,
-                                  &result->display_native_modifier), "open VP9 DMA-BUF renderer");
+        CHECK(dmabuf_display_open(&run.display, channel, TEST_WIDTH, TEST_HEIGHT,
+                                  TEST_UV_OFFSET * (depth > 8 ? 2 : 1), depth, MAX_RECONSTRUCTIONS, run.surface_bytes,
+                                  &result->display_native_modifier, native_display, show_mismatch), "open VP9 DMA-BUF renderer");
     for (unsigned i = 0; i < MAX_RECONSTRUCTIONS; ++i) {
         if (display) {
             CHECK(dmabuf_alloc_vram(channel->rm, H_DEST + i, run.surface_bytes), "allocate exportable VP9 VRAM");

@@ -1,10 +1,11 @@
 # NVDEC compatibility report
 
-From the repository root on Linux x86-64, build with a C compiler, `pkg-config`, EGL, GLES, libdrm, VDPAU and GStreamer codecparser development headers, and the NVIDIA source/header checkouts. FFmpeg with MPEG-2, libaom, SVT-AV1, dav1d and libvpx generates the test streams and references.
+From the repository root on Linux x86-64, build with a C compiler, `pkg-config`, EGL, GLES, libdrm, SDL2, VDPAU and GStreamer codecparser development headers, and the NVIDIA source/header checkouts. FFmpeg with MPEG-2, libx264, libx265, libaom, SVT-AV1, dav1d and libvpx generates the test streams and references.
 
 ```sh
 make nvdec_compat
 make compat-samples
+make compat-vc1-sample
 ./build/nvdec_compat
 ```
 
@@ -34,6 +35,10 @@ This is a render-time snapshot. GPU-only mappings, unfamiliar channel or packet 
 | Case | Verification |
 | --- | --- |
 | MPEG-2 I/P and I/P/B | Two 36-frame moving 640×360 transport streams. Each case opens a clean channel, verifies host and NVDEC semaphores, decodes via RM, and compares every NV12 byte in display order. The FFmpeg software reference allows a maximum per-sample delta of 6 for these fixtures, to accommodate differences in MPEG-2 reconstruction and rounding. The report also gives the exact differing-byte count and the observed maximum. |
+| H.264 I/P | A 12-frame progressive 640×360 Constrained Baseline Annex B stream. Direct NVDEC decode and prediction share two NV12 VRAM surfaces with native EGL import. Every rendered frame matches the FFmpeg reference. [H.264 decode and EGL notes](h264-nvdec.md) |
+| HEVC I/P | A 12-frame progressive 640×360 Main Annex B stream. The direct path follows the short-term reference picture set and shares its NV12 VRAM with native EGL. All displayed frames match FFmpeg. [HEVC decode and EGL notes](hevc-nvdec.md) |
+| VC-1 I/P | A 12-frame progressive 320×240 Advanced Profile stream with coded P and skipped pictures. The original NV12 VRAM surfaces are imported natively into EGL and every rendered frame matches FFmpeg. [VC-1 fixture and decode notes](vc1-nvdec.md) |
+| VP8 key/inter | A 12-frame moving 640×360 version 0 IVF stream. NVDEC retains GOLDEN, ALTREF and LAST as VRAM surface slots. Every frame is sampled from the original NV12 allocation through native EGL and compared against libvpx. [VP8 decode and EGL notes](vp8-nvdec.md) |
 | AV1 keyframes | One 8-bit NV12 and two 10-bit P010 640×360 keyframes decoded via RM. The app generates the picture setup from each stream, loads the selected NVDEC default entropy table and requires an exact match to dav1d. |
 | AV1 moving 8-bit and 10-bit | Both streams decode through RM and compare each displayed NV12 or P010 frame with dav1d. Each has 26 coded pictures and 24 display events, including six displayed from retained reconstructions. |
 | AV1 segmentation | An 8-bit moving IVF generated with libaom variance AQ. The suite requires a segmentation-map write and a displayed reuse of a reference map, and compares every displayed NV12 frame with dav1d. |
@@ -48,8 +53,11 @@ This is a render-time snapshot. GPU-only mappings, unfamiliar channel or packet 
 | VP9 display order | A 24-display moving IVF from two-pass libvpx encoding with hierarchical ALTREF. The suite requires a multi-picture superframe, a hidden picture and a `show_existing_frame` event that displays a hidden reconstruction. Every displayed NV12 frame must match libvpx. |
 | VP9 segmentation | A 24-frame moving IVF generated with libvpx variance AQ. The suite requires map writes, saved-map reuse and temporal updates, and compares every displayed NV12 byte with libvpx. |
 | VP9 multi-tile | A 24-frame moving IVF with a 2×2 grid throughout. The suite requires multiple rows and columns on every displayed frame and compares every displayed NV12 byte with libvpx. |
-| VP9 DMA-BUF display | With `--vp9-display`, the three moving depth fixtures use the original decode/reference VRAM objects for EGL sampling. A GLES shader renders RGB and checks full-depth YUV samples against libvpx on all 72 frames. |
+| VP9 zero-copy DMA-BUF display | With `--vp9-display`, the three moving depth fixtures use the original decode/reference VRAM objects for EGL sampling. A GLES shader renders RGB and checks full-depth YUV samples against libvpx on all 72 frames. |
+| VP9 native EGL probe | With `--vp9-native-display`, standard EGL samples the original VRAM reconstruction with the native NV12, P010 or P012 FourCC. The suite reports a pixel mismatch on the tested device. [Layout and results](vp9-nvdec.md#native-vp9-dma-buf-layout-investigation) |
 | DMA-BUF | Allocate synthetic block-linear VRAM for each listed format and export it through NVIDIA DRM PRIME. Query the same GPU's headless EGL device and attempt import with the per-plane pitches, offsets and modifier. PRIME results, advertised format/modifier support and actual import results are printed separately. These checks do not establish decoder writes, reference reads or rendered pixel correctness for those formats. |
+
+On a graphical desktop, run `./build/nvdec_compat --vp9-show-mismatch` to open a window for the first mismatched frame of each moving VP9 fixture. Native EGL RGB is on the left and the same frame from libvpx is on the right. The window title identifies the format and zero-based display-frame index. Close the window or press Escape to continue. The test still reports the original pixel differences and its exit status.
 
 Decode and DMA-BUF tests run only for the validated GB205 configuration with driver `615.78.08`, `CA6F` GPFIFO, `C661` USERMODE, `CFB0` decoder and NVDEC0. Other driver/GPU combinations can report inventory. The legacy inventory envelope handling follows the local direct backend and has yet to be verified on a second driver branch. Missing fixtures or an unavailable DRM node are shown as skips. The process exits nonzero for a failed test, a failed inventory operation, or no matching GPU. An EGL rejection of a pair the driver did not advertise is reported as a compatibility result.
 
@@ -60,9 +68,11 @@ For exact MPEG-2 comparisons on a machine with a working VDPAU X display, genera
 ./build/nvdec_compat --vdpau-reference
 ```
 
-`make compat-samples` generates all test videos from FFmpeg’s `testsrc2` source, including the three AV1 keyframes and all VP9 fixtures. The 8-bit keyframe uses cropped and tiled frames to exercise IntraBC. To generate the same set directly, run `./samples/gencompat.sh --av1-variants`.
+`make compat-samples` generates the synthetic fixtures from FFmpeg’s `testsrc2` source, including the three AV1 keyframes and all VP9 fixtures. The 8-bit keyframe uses cropped and tiled frames to exercise IntraBC. To generate the same set directly, run `./samples/gencompat.sh --av1-variants`.
 
-IVF stores compressed AV1 and VP9 packets and their timestamps. The generated `.ts` and `.ivf` streams and the `.raw`, `.nv12`, `.p010` and `.p012` pixel references are ignored by Git. Old `.setup` files are firmware descriptor captures from earlier experiments. The suite builds its own descriptors at runtime.
+The separate `make compat-vc1-sample` target prepares the VC-1 fixture from FFmpeg FATE using curl and SHA-256 verification. [VC-1 sample details](vc1-nvdec.md)
+
+IVF stores compressed AV1 and VP9 packets and their timestamps. The generated `.ts`, `.h264`, `.hevc`, `.vc1` and `.ivf` streams and the `.raw`, `.nv12`, `.p010` and `.p012` pixel references are ignored by Git. Old `.setup` files are firmware descriptor captures from earlier experiments. The suite builds its own descriptors at runtime.
 
 The only files to track under `samples/compat` are `av1-key.cdf` and `av1-default-q3.cdf`, 12 KiB each. They contain packed NVDEC default entropy tables for quantizer categories 2 and 3. The encoder generates the video and dav1d generates the AV1 pixel references. NVDEC loads the packed tables to initialize hardware entropy decoding. [AV1 firmware and seed notes](av1-nvdec.md)
 

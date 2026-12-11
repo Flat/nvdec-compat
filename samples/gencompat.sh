@@ -31,6 +31,29 @@ mpeg2() {
 mpeg2 mpeg2-ip 0
 mpeg2 mpeg2-ipb 2
 
+# Progressive Baseline, one slice per picture and a single past reference.
+"$ffmpeg" -v error -nostdin -y -f lavfi -i 'testsrc2=size=640x360:rate=30' \
+    -frames:v 12 -an -c:v libx264 -profile:v baseline -pix_fmt yuv420p \
+    -x264-params 'ref=1:bframes=0:keyint=12:min-keyint=12:scenecut=0:aud=1:slices=1' \
+    -f h264 "$dir/h264-ip.h264"
+"$ffmpeg" -v error -nostdin -y -c:v h264 -i "$dir/h264-ip.h264" \
+    -pix_fmt nv12 -fps_mode passthrough -f rawvideo "$dir/h264-ip.nv12"
+
+# Progressive Main with one slice and one active past reference.
+"$ffmpeg" -v error -nostdin -y -f lavfi -i 'testsrc2=size=640x360:rate=30' \
+    -frames:v 12 -an -c:v libx265 -profile:v main -pix_fmt yuv420p \
+    -x265-params 'pools=none:frame-threads=1:log-level=error:ref=1:bframes=0:keyint=12:min-keyint=12:scenecut=0:aud=1:weightp=0:wpp=0:slices=1' \
+    -f hevc "$dir/hevc-ip.hevc"
+"$ffmpeg" -v error -nostdin -y -c:v hevc -i "$dir/hevc-ip.hevc" \
+    -pix_fmt nv12 -fps_mode passthrough -f rawvideo "$dir/hevc-ip.nv12"
+
+# One VP8 keyframe followed by visible inter frames with one token partition.
+"$ffmpeg" -v error -nostdin -y -f lavfi -i 'testsrc2=size=640x360:rate=30' \
+    -frames:v 12 -an -c:v libvpx -pix_fmt yuv420p -crf 20 -b:v 1M -g 12 \
+    -auto-alt-ref 0 -lag-in-frames 0 -f ivf "$dir/vp8-ip.ivf"
+"$ffmpeg" -v error -nostdin -y -c:v libvpx -i "$dir/vp8-ip.ivf" \
+    -pix_fmt nv12 -fps_mode passthrough -f rawvideo "$dir/vp8-ip.nv12"
+
 av1_keyframe() {
     name=$1
     pixel_format=$2
