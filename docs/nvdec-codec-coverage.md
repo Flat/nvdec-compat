@@ -5,6 +5,7 @@ This inventory covers the Linux desktop decode paths and records the state of th
 **Coverage terms.** *Verified* means a named kernel-only fixture compared displayed pixels with an independent decoder. *Implemented* means the code handles the feature, but the suite does not assert that a fixture exercises it. *Partial* gives the verified subset and the remaining gap. *Missing* means there is no direct decoder or feature path here. *Unknown* describes NVIDIA support for the cited configuration. A trace, descriptor field, API enumeration or successful capability query is evidence for investigation. A pixel comparison is required to mark a feature verified.
 
 The verification baseline is GeForce RTX 5070 (GB205), Linux driver 615.78.08, decoder class CFB0, NVDEC0. Generated decode fixtures use 640×360 display output. The VC-1 FATE fixture uses 320×240. Generated fixture names come from the [compatibility suite](../src/main.c) and [sample generator](../samples/gencompat.sh). For precision and DRM layout, see the [surface matrix](nvdec-surfaces.md).
+A separate [284×160 native EGL sweep](nvdec-small-surfaces.md) tests shared luma and chroma modifiers across all nine implemented codecs, including the 80-row chroma boundary and an outstanding VP9 10-bit inter-frame mismatch.
 
 ## Codec and profile inventory
 
