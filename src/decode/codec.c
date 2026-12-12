@@ -75,8 +75,3 @@ int compare_tiled_420_4row_gob(FILE *reference, const void *surface, unsigned by
 {
     return compare_420(reference, surface, bytes_per_sample, true, result);
 }
-
-int compare_nv12(FILE *reference, const void *surface, struct decode_result *result)
-{
-    return compare_tiled_420(reference, surface, 1, result);
-}

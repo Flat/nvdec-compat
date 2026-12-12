@@ -11,15 +11,34 @@
 #include <sys/utsname.h>
 #include <unistd.h>
 
-enum { MPEG2_SOFTWARE_MAX_DELTA = 6 };
-
 struct codec_case {
     const char *name, *sample, *software_ref, *vdpau_ref;
     unsigned depth;
     bool inter;
-    enum { COVERAGE_NONE, MPEG1_IPB, H264_INTER, HEVC_INTER, VC1_INTER, MPEG4_INTER, MPEG4_B, VP8_INTER, SEGMENTATION_REUSE, SEGMENTATION_TEMPORAL, LOOP_RESTORATION, SUPERRES, FILM_GRAIN_OVERLAP, VP9_KEYFRAME, VP9_INTER, VP9_DISPLAY_ORDER, VP9_SEGMENTATION, VP9_TILE_GRID } coverage;
+    enum { COVERAGE_NONE, MPEG1_IPB, MPEG2_INTER, H264_INTER, HEVC_INTER, VC1_INTER, MPEG4_INTER, MPEG4_B, VP8_INTER, SEGMENTATION_REUSE, SEGMENTATION_TEMPORAL, LOOP_RESTORATION, SUPERRES, FILM_GRAIN_OVERLAP, VP9_KEYFRAME, VP9_INTER, VP9_DISPLAY_ORDER, VP9_SEGMENTATION, VP9_TILE_GRID } coverage;
     const char *grain_free_ref;
 };
+
+static unsigned required_suite(const struct codec_case *test)
+{
+    switch (test->coverage) {
+    case MPEG1_IPB:
+    case MPEG2_INTER: return RM_TEST_MPEG12;
+    case MPEG4_INTER:
+    case MPEG4_B: return RM_TEST_MPEG4;
+    case H264_INTER: return RM_TEST_H264;
+    case HEVC_INTER: return RM_TEST_HEVC;
+    case VC1_INTER: return RM_TEST_VC1;
+    case VP8_INTER: return RM_TEST_VP8;
+    case VP9_KEYFRAME:
+    case VP9_INTER:
+    case VP9_DISPLAY_ORDER:
+    case VP9_SEGMENTATION:
+    case VP9_TILE_GRID:
+        return test->depth == 8 ? RM_TEST_VP9_8 : RM_TEST_VP9_HIGH;
+    default: return RM_TEST_AV1;
+    }
+}
 
 static int run_codec(const nv_ioctl_card_info_t *card, unsigned branch, const struct rm_profile *profile,
                      const char *dir,
@@ -39,17 +58,25 @@ static int run_codec(const nv_ioctl_card_info_t *card, unsigned branch, const st
     bool vp8 = test->coverage == VP8_INTER;
     bool mpeg4 = test->coverage == MPEG4_INTER || test->coverage == MPEG4_B;
     bool mpeg1 = test->coverage == MPEG1_IPB;
-    bool direct_display = h264 || hevc || vc1 || vp8 || mpeg4 || mpeg1;
-    bool av1 = !vp9 && !direct_display && test->depth != 0;
+    bool mpeg2 = test->coverage == MPEG2_INTER;
+    bool direct_display = h264 || hevc || vc1 || vp8 || mpeg4 || mpeg1 || mpeg2;
+    bool av1 = !vp9 && !direct_display;
+    const char *reference = vdpau && test->vdpau_ref ? test->vdpau_ref : test->software_ref;
+    bool explicit_display = vp9_display;
+    if (vp9 && (!profile->video.vp9_firmware_parser ||
+                (vdpau && test->vdpau_ref && !vp9_display))) {
+        vp9_display = true;
+        native_mode = VP9_NATIVE_HOST;
+    }
     bool display = vp9_display || direct_display;
     bool native_display = vp9_display && native_mode != VP9_NATIVE_OFF;
     bool firmware_parser = native_display && native_mode != VP9_NATIVE_HOST;
-    enum { MPEG_SOFTWARE_MAX_RGB_DELTA = 8 };
+    enum { MPEG_SOFTWARE_MAX_RGB_DELTA = 8, MPEG2_SOFTWARE_MAX_RGB_DELTA = 9 };
     unsigned limit = 0;
-    if (!vdpau && (mpeg1 || mpeg4))
+    if (!vdpau && mpeg2)
+        limit = MPEG2_SOFTWARE_MAX_RGB_DELTA;
+    else if (!vdpau && (mpeg1 || mpeg4))
         limit = MPEG_SOFTWARE_MAX_RGB_DELTA;
-    else if (!vdpau && !av1 && !vp9 && !direct_display)
-        limit = MPEG2_SOFTWARE_MAX_DELTA;
     if (!rc) {
         rc = channel_open(&channel, &rm, profile);
         step = channel.step;
@@ -62,29 +89,31 @@ static int run_codec(const nv_ioctl_card_info_t *card, unsigned branch, const st
                                test->depth, &result) :
                 av1_test(&channel, dir, test->sample, test->software_ref, test->depth, &result);
         } else if (h264) {
-            rc = h264_test(&channel, dir, test->sample, test->software_ref, &result);
+            rc = h264_test(&channel, dir, test->sample,
+                           reference, &result);
         } else if (hevc) {
-            rc = hevc_test(&channel, dir, test->sample, test->software_ref, &result);
+            rc = hevc_test(&channel, dir, test->sample,
+                           reference, &result);
         } else if (vc1) {
-            rc = vc1_test(&channel, dir, test->sample, test->software_ref, &result);
+            rc = vc1_test(&channel, dir, test->sample, reference, &result);
         } else if (mpeg4) {
             rc = mpeg4_test(&channel, dir, test->sample,
-                            vdpau ? test->vdpau_ref : test->software_ref,
+                            reference,
                             test->coverage == MPEG4_B, &result);
         } else if (vp8) {
             rc = vp8_test(&channel, dir, test->sample, test->software_ref, &result);
         } else if (vp9) {
-            rc = vp9_test(&channel, dir, test->sample, test->software_ref,
+            rc = vp9_test(&channel, dir, test->sample, reference,
                           test->depth, vp9_display, native_mode, show_mismatch, &result);
         } else {
             rc = mpeg2_test(&channel, dir, test->sample,
-                            vdpau ? test->vdpau_ref : test->software_ref, mpeg1, &result);
+                            reference, mpeg1, &result);
         }
         step = result.step;
     }
-    bool skip = !vp9_display && rc == -ENOENT && step && (!strcmp(step, "open fixture") || !strcmp(step, "open AV1 reference") ||
+    bool skip = !explicit_display && rc == -ENOENT && step && (!strcmp(step, "open fixture") || !strcmp(step, "open AV1 reference") ||
                         !strcmp(step, "prepare AV1 keyframe") || !strcmp(step, "parse transport stream"));
-    if (!rc && (display && !mpeg4 && !mpeg1 ? result.different != 0 : result.max_delta > limit)) {
+    if (!rc && (display && !limit ? result.different != 0 : result.max_delta > limit)) {
         rc = -EILSEQ;
         step = "pixel comparison";
     }
@@ -115,7 +144,7 @@ static int run_codec(const nv_ioctl_card_info_t *card, unsigned branch, const st
         rc = -EINVAL;
         step = "verify AV1 film grain overlap on every displayed frame";
     }
-    if (!rc && firmware_parser && !result.vp9_inter) {
+    if (!rc && vp9_inter && firmware_parser && !result.vp9_inter) {
         rc = -EINVAL;
         step = "verify VP9 firmware parser inter pictures";
     }
@@ -139,12 +168,12 @@ static int run_codec(const nv_ioctl_card_info_t *card, unsigned branch, const st
     }
     printf("  %-20s %s", test->name, skip ? "SKIP" : rc ? "FAIL" : "PASS");
     if (result.frames) {
-        printf(" ref=%s frames=%u", av1 ? "dav1d" : (vp8 || vp9) ? "libvpx" : test->vdpau_ref && vdpau ? "vdpau" : "ffmpeg", result.frames);
+        printf(" ref=%s frames=%u", test->vdpau_ref && vdpau ? "vdpau" : av1 ? "dav1d" : (vp8 || vp9) ? "libvpx" : "ffmpeg", result.frames);
         if (display)
             printf(" diff-pixels=%" PRIu64, result.different);
         else
             printf(" diff=%" PRIu64 " max-delta=%u", result.different, result.max_delta);
-        if (mpeg1 || mpeg4)
+        if (mpeg1 || mpeg2 || mpeg4)
             printf(" max-rgb-delta=%u", result.max_delta);
         if (test->coverage == SEGMENTATION_REUSE)
             printf(" segment-maps-written=%u displayed-map-reuses=%u",
@@ -166,8 +195,8 @@ static int run_codec(const nv_ioctl_card_info_t *card, unsigned branch, const st
             const char *header = native_mode == VP9_NATIVE_ZERO ? "zero" :
                                  native_mode == VP9_NATIVE_OMIT ? "omit" : "full";
             printf(" inter=%u parser=firmware header=%s", result.vp9_inter, header);
-        } else if (vp9_inter)
-            printf(" inter=%u adapted=%u reused=%u show-existing=%u", result.vp9_inter,
+        } else if (vp9)
+            printf(" parser=host inter=%u adapted=%u reused=%u show-existing=%u", result.vp9_inter,
                    result.vp9_adapted, result.vp9_loaded_adapted, result.vp9_existing);
         if (test->coverage == VP9_DISPLAY_ORDER)
             printf(" superframes=%u hidden=%u show-existing-hidden=%u", result.vp9_superframes,
@@ -181,7 +210,9 @@ static int run_codec(const nv_ioctl_card_info_t *card, unsigned branch, const st
             printf(" egl-imports=%u view=%s modifier=0x%016" PRIx64 " kms-modifier=0x%016" PRIx64,
                    result.display_imports, (native_display || direct_display) ? "native-YUV" : "R8:linear",
                    (native_display || direct_display) ? result.display_native_modifier : UINT64_C(0), result.display_native_modifier);
-        if (!av1 && !vp9)
+        if (vc1)
+            printf(" I/P/skipped=%u/%u/%u", result.types[1], result.types[2], result.types[0]);
+        else if (!av1 && !vp9)
             printf(" I/P/B=%u/%u/%u limit=%u", result.types[1], result.types[2],
                    result.types[3], limit);
     }
@@ -256,20 +287,20 @@ static int run_report(const struct report_options *options)
             if (profile.fifo)
                 printf("  RM fifo=%04x decoder=%04x engine=%#x submission=%s\n",
                        profile.fifo, profile.decoder, profile.engine,
-                       profile.submission == RM_CA6F_TOKEN ? "CA6F token" : "unverified");
-            if (info_only || profile.submission == RM_DISCOVERY_ONLY) {
+                       !profile.suite ? "unverified" : profile.usermode ? "token" : "GPPut");
+            if (info_only || profile.suite == RM_NO_CODECS) {
                 printf("  suite SKIP (%s)\n", info_only ? "info only" : "unverified driver/GPU/classes");
             } else {
                 static const struct codec_case cases[] = {
                     { "MPEG-1 I/P/B", "mpeg1-ipb.ts", "mpeg1-ipb.nv12", "mpeg1-ipb.vdpau.nv12", 8, true, MPEG1_IPB, NULL },
-                    { "MPEG-2 I/P", "mpeg2-ip.ts", "mpeg2-ip.nv12", "mpeg2-ip.vdpau.nv12", 0, false, COVERAGE_NONE, NULL },
-                    { "H.264 I/P", "h264-ip.h264", "h264-ip.nv12", NULL, 8, true, H264_INTER, NULL },
-                    { "HEVC I/P", "hevc-ip.hevc", "hevc-ip.nv12", NULL, 8, true, HEVC_INTER, NULL },
-                    { "VC-1 I/P", "vc1-ip.vc1", "vc1-ip.nv12", NULL, 8, true, VC1_INTER, NULL },
+                    { "MPEG-2 I/P", "mpeg2-ip.ts", "mpeg2-ip.nv12", "mpeg2-ip.vdpau.nv12", 8, true, MPEG2_INTER, NULL },
+                    { "H.264 I/P", "h264-ip.h264", "h264-ip.nv12", "h264-ip.vdpau.nv12", 8, true, H264_INTER, NULL },
+                    { "HEVC I/P", "hevc-ip.hevc", "hevc-ip.nv12", "hevc-ip.vdpau.nv12", 8, true, HEVC_INTER, NULL },
+                    { "VC-1 I/P", "vc1-ip.vc1", "vc1-ip.nv12", "vc1-ip.vdpau.nv12", 8, true, VC1_INTER, NULL },
                     { "MPEG-4 I/P", "mpeg4-ip.m4v", "mpeg4-ip.nv12", "mpeg4-ip.vdpau.nv12", 8, true, MPEG4_INTER, NULL },
                     { "MPEG-4 I/P/B", "mpeg4-ipb.m4v", "mpeg4-ipb.nv12", "mpeg4-ipb.vdpau.nv12", 8, true, MPEG4_B, NULL },
                     { "VP8 key/inter", "vp8-ip.ivf", "vp8-ip.nv12", NULL, 8, true, VP8_INTER, NULL },
-                    { "MPEG-2 I/P/B", "mpeg2-ipb.ts", "mpeg2-ipb.nv12", "mpeg2-ipb.vdpau.nv12", 0, false, COVERAGE_NONE, NULL },
+                    { "MPEG-2 I/P/B", "mpeg2-ipb.ts", "mpeg2-ipb.nv12", "mpeg2-ipb.vdpau.nv12", 8, true, MPEG2_INTER, NULL },
                     { "AV1 8-bit keyframe", "av1-key.ivf", "av1-key.nv12", NULL, 8, false, COVERAGE_NONE, NULL },
                     { "AV1 10-bit keyframe", "av1-key-10bit.ivf", "av1-key-10bit.p010", NULL, 10, false, COVERAGE_NONE, NULL },
                     { "AV1 10-bit key q3", "av1-key-10bit-q3.ivf", "av1-key-10bit-q3.p010", NULL, 10, false, COVERAGE_NONE, NULL },
@@ -281,19 +312,26 @@ static int run_report(const struct report_options *options)
                     { "AV1 super-resolution", "av1-superres.ivf", "av1-superres.raw", NULL, 8, true, SUPERRES, NULL },
                     { "AV1 film grain", "av1-grain.ivf", "av1-grain.raw", NULL, 8, true, COVERAGE_NONE, "av1-grain-clean.raw" },
                     { "AV1 10-bit grain", "av1-grain-10bit.ivf", "av1-grain-10bit.raw", NULL, 10, true, FILM_GRAIN_OVERLAP, "av1-grain-10bit-clean.raw" },
-                    { "VP9 8-bit keyframe", "vp9-key.ivf", "vp9-key.nv12", NULL, 8, false, VP9_KEYFRAME, NULL },
-                    { "VP9 8-bit moving", "vp9-inter.ivf", "vp9-inter.nv12", NULL, 8, true, VP9_INTER, NULL },
-                    { "VP9 display order", "vp9-display-order.ivf", "vp9-display-order.nv12",NULL, 8, true, VP9_DISPLAY_ORDER, NULL },
-                    { "VP9 segmentation", "vp9-segmentation.ivf", "vp9-segmentation.nv12", NULL, 8, true, VP9_SEGMENTATION, NULL },
-                    { "VP9 multi-tile", "vp9-tiles.ivf", "vp9-tiles.nv12", NULL, 8, true, VP9_TILE_GRID, NULL },
+                    { "VP9 8-bit keyframe", "vp9-key.ivf", "vp9-key.nv12", "vp9-key.vdpau.nv12", 8, false, VP9_KEYFRAME, NULL },
+                    { "VP9 8-bit moving", "vp9-inter.ivf", "vp9-inter.nv12", "vp9-inter.vdpau.nv12", 8, true, VP9_INTER, NULL },
+                    { "VP9 display order", "vp9-display-order.ivf", "vp9-display-order.nv12", "vp9-display-order.vdpau.nv12", 8, true, VP9_DISPLAY_ORDER, NULL },
+                    { "VP9 segmentation", "vp9-segmentation.ivf", "vp9-segmentation.nv12", "vp9-segmentation.vdpau.nv12", 8, true, VP9_SEGMENTATION, NULL },
+                    { "VP9 multi-tile", "vp9-tiles.ivf", "vp9-tiles.nv12", "vp9-tiles.vdpau.nv12", 8, true, VP9_TILE_GRID, NULL },
                     { "VP9 10-bit moving", "vp9-inter-10bit.ivf", "vp9-inter-10bit.p010", NULL, 10, true, VP9_INTER, NULL },
                     { "VP9 12-bit moving", "vp9-inter-12bit.ivf", "vp9-inter-12bit.p012", NULL, 12, true, VP9_INTER, NULL },
                 };
-                for (size_t j = 0; j < sizeof cases / sizeof *cases; ++j)
+                if (profile.suite != RM_FULL_SUITE)
+                    printf("  running only codecs verified on this profile\n");
+                if ((profile.suite & RM_TEST_VP9_8) && !(profile.suite & RM_TEST_VP9_HIGH))
+                    printf("  VP9 Profile 2 SKIP (10/12-bit decode unavailable on this profile)\n");
+                for (size_t j = 0; j < sizeof cases / sizeof *cases; ++j) {
+                    if (!(profile.suite & required_suite(&cases[j])))
+                        continue;
                     failures += run_codec(card, branch, &profile, dir, &cases[j], vdpau,
                                           (options->vp9_display || options->native_mode) && cases[j].coverage == VP9_INTER,
                                           options->native_mode, options->show_mismatch);
-                for (unsigned depth = 8; depth <= 10; depth += 2) {
+                }
+                for (unsigned depth = 8; (profile.suite & RM_TEST_AV1) && depth <= 10; depth += 2) {
                     int plan_rc = av1_check_plan(dir, depth);
                     if (plan_rc)
                         printf("  AV1 %u-bit stream plan %s (%s)\n", depth,

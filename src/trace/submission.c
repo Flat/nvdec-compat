@@ -13,7 +13,8 @@
 #include <sys/uio.h>
 #include <unistd.h>
 #include <vdpau/vdpau_x11.h>
-#include <alloc/alloc_channel.h>
+#include "../rm_channel_580.h"
+#include <class/clc06f.h>
 #include <class/clca6f.h>
 #include "../nvdec_classes.h"
 #include <classes/video/clc9b0.h>
@@ -100,14 +101,14 @@ static bool channel_uses_580_layout(const uint8_t *out, size_t size)
 {
     uint32_t declared = size == 48 ? word(out, 32) : size == 32 ? word(out, 24) : 0;
     if (declared)
-        return declared == 0x170;
+        return rm_channel_uses_580(0, declared);
     FILE *version = fopen("/sys/module/nvidia/version", "r");
     if (!version)
         return false;
     unsigned branch = 0;
     int parsed = fscanf(version, "%u", &branch);
     fclose(version);
-    return parsed == 1 && branch == 580;
+    return parsed == 1 && rm_channel_uses_580(branch, 0);
 }
 
 void submission_ioctl(unsigned nr, const uint8_t *out, size_t size,
@@ -135,12 +136,16 @@ void submission_ioctl(unsigned nr, const uint8_t *out, size_t size,
                     fifos[i] = (struct fifo){ .client = client, .channel = handle, .entries = entries,
                         .ring = quad(params, offsetof(NV_CHANNEL_ALLOC_PARAMS, gpFifoOffset)) };
                     bool old = channel_uses_580_layout(out, size);
-                    size_t memory = old ? 0x20 : offsetof(NV_CHANNEL_ALLOC_PARAMS, hUserdMemory);
-                    size_t offset = old ? 0x40 : offsetof(NV_CHANNEL_ALLOC_PARAMS, userdOffset);
+                    size_t memory = old ? offsetof(struct rm_channel_580, hUserdMemory) :
+                                          offsetof(NV_CHANNEL_ALLOC_PARAMS, hUserdMemory);
+                    size_t offset = old ? offsetof(struct rm_channel_580, userdOffset) :
+                                          offsetof(NV_CHANNEL_ALLOC_PARAMS, userdOffset);
                     if (params_size >= offset + 8) {
                         fifos[i].userd = word(params, memory);
                         fifos[i].userd_offset = quad(params, offset);
                     }
+                    if (cls == PASCAL_CHANNEL_GPFIFO_A && !fifos[i].userd)
+                        fifos[i].userd = handle;
                     for (unsigned j = 0; j < 8; ++j)
                         fifos[i].subchannel[j].codec = UINT32_MAX;
                     break;

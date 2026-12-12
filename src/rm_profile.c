@@ -6,10 +6,18 @@
 #include <class/clca6f.h>
 #include <string.h>
 
-static const struct rm_profile blackwell = {
-    .fifo = BLACKWELL_CHANNEL_GPFIFO_B, .usermode = HOPPER_USERMODE_A,
-    .decoder = NVCFB0_VIDEO_DECODER, .engine = NV2080_ENGINE_TYPE_NVDEC0,
-    .submission = RM_CA6F_TOKEN,
+/* The exact pairs we have run. New validated driver versions can reuse the
+ * same FIFO and decoder classes without adding any codec parameters. */
+static const struct {
+    NvU32 arch, implementation;
+    const char *version;
+    NvU32 fifo, decoder;
+} verified[] = {
+    /* GP106 as reported by MC_GET_ARCH_INFO. */
+    { 0x130, 6, "580.196.11", PASCAL_CHANNEL_GPFIFO_A, NVC2B0_VIDEO_DECODER },
+    { NV2080_CTRL_MC_ARCH_INFO_ARCHITECTURE_GB200,
+      NV2080_CTRL_MC_ARCH_INFO_IMPLEMENTATION_GB205, "615.78.08",
+      BLACKWELL_CHANNEL_GPFIFO_B, NVCFB0_VIDEO_DECODER },
 };
 
 static bool gpu_has_class(const struct gpu_info *info, NvU32 cls)
@@ -31,27 +39,53 @@ static bool available(const struct gpu_info *gpu, const struct rm_profile *profi
     return false;
 }
 
+static void configure_decoder(struct rm_profile *profile)
+{
+    switch (profile->decoder) {
+    case NVC2B0_VIDEO_DECODER:
+        profile->suite = RM_COMMON_SUITE;
+        break;
+    case NVCFB0_VIDEO_DECODER:
+        profile->suite = RM_FULL_SUITE;
+        profile->video = (struct nvdec_config){
+            .native_nv12 = 9, .vp9_extension = 6,
+            .extra_scratch = true, .vp9_firmware_parser = true,
+        };
+        break;
+    }
+}
+
 struct rm_profile rm_select_profile(const struct gpu_info *gpu, const char *version)
 {
-    if (gpu->arch.architecture == NV2080_CTRL_MC_ARCH_INFO_ARCHITECTURE_GB200 &&
-        gpu->arch.implementation == NV2080_CTRL_MC_ARCH_INFO_IMPLEMENTATION_GB205 &&
-        available(gpu, &blackwell)) {
-        struct rm_profile profile = blackwell;
-        if (strcmp(version, "615.78.08"))
-            profile.submission = RM_DISCOVERY_ONLY;
-        return profile;
+    struct rm_profile candidate = { .engine = NV2080_ENGINE_TYPE_NVDEC0 };
+    for (size_t i = 0; i < sizeof verified / sizeof *verified; ++i) {
+        if (gpu->arch.architecture != verified[i].arch ||
+            gpu->arch.implementation != verified[i].implementation)
+            continue;
+        struct rm_profile p = {
+            .fifo = verified[i].fifo, .decoder = verified[i].decoder,
+            .engine = NV2080_ENGINE_TYPE_NVDEC0,
+        };
+        if (p.fifo == BLACKWELL_CHANNEL_GPFIFO_B)
+            p.usermode = HOPPER_USERMODE_A;
+        if (!available(gpu, &p))
+            continue;
+        if (!strcmp(version, verified[i].version)) {
+            configure_decoder(&p);
+            return p;
+        }
+        candidate = p;
     }
 
-    if (gpu_has_class(gpu, PASCAL_CHANNEL_GPFIFO_A)) {
-        struct rm_profile candidate = {
-            .fifo = PASCAL_CHANNEL_GPFIFO_A, .engine = NV2080_ENGINE_TYPE_NVDEC0,
-            .submission = RM_DISCOVERY_ONLY,
-        };
-        for (unsigned i = 0; i < sizeof vdpau_580_decoders / sizeof *vdpau_580_decoders; ++i) {
+    /* Discovery only. A matching class list alone never enables submission. */
+    if (!candidate.fifo && gpu_has_class(gpu, PASCAL_CHANNEL_GPFIFO_A)) {
+        candidate.fifo = PASCAL_CHANNEL_GPFIFO_A;
+        for (size_t i = 0; i < sizeof vdpau_580_decoders / sizeof *vdpau_580_decoders; ++i) {
             candidate.decoder = vdpau_580_decoders[i];
             if (available(gpu, &candidate))
                 return candidate;
         }
+        return (struct rm_profile){0};
     }
-    return (struct rm_profile){0};
+    return candidate.fifo ? candidate : (struct rm_profile){0};
 }

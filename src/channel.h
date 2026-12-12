@@ -19,10 +19,12 @@ enum {
     DMA_COHERENT = DRF_DEF(OS46, _FLAGS, _CACHE_SNOOP, _ENABLE),
     DMA_DEFER_TLB = DRF_DEF(OS46, _FLAGS, _DEFER_TLB_INVALIDATION, _TRUE),
     PB_SLOT_BYTES = 0x200,
+    PB_PICTURE_BYTES = PB_SLOT_BYTES - 6 * sizeof(uint32_t), /* completion semaphore */
 };
 
 struct channel {
     const struct rm_device *rm;
+    struct nvdec_config video;
     const char *step;
     rm_mapping usermode, userd, pb, fence, errnote;
     uint64_t pb_va, fence_va, err_va;
@@ -31,9 +33,10 @@ struct channel {
 
 int channel_open(struct channel *c, const struct rm_device *rm, const struct rm_profile *profile);
 void channel_close(struct channel *c);
-/* Serial suite only. Wait for each picture release before submitting another. */
 int channel_submit(struct channel *c, const uint32_t *words, size_t count);
-int channel_wait(const struct channel *c, size_t offset, uint32_t value);
+/* Serial suite. Append a decoder release and wait before the next picture. */
+int channel_submit_picture(struct channel *c, const uint32_t *words, size_t count,
+                           uint32_t value);
 int channel_invalidate(const struct channel *c);
 int channel_map(const struct channel *c, NvHandle handle, size_t bytes, NvU32 flags, uint64_t *va);
 int channel_sysmem(const struct channel *c, NvHandle handle, size_t size, rm_mapping *map);

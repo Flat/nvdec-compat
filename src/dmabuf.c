@@ -70,7 +70,7 @@ EGLDisplay dmabuf_open_egl(int drm)
     return EGL_NO_DISPLAY;
 }
 
-int dmabuf_export_vram(const struct rm_device *rm, int drm, NvHandle handle,
+int dmabuf_export_kms(const struct rm_device *rm, int drm, NvHandle handle,
                         size_t size, unsigned pitch, bool block_linear, int *rm_fd, int *prime_fd)
 {
     *rm_fd = open("/dev/nvidiactl", O_RDWR | O_CLOEXEC);
@@ -121,8 +121,12 @@ int dmabuf_open_device(const struct rm_device *rm, uint64_t *modifier)
     int rc = 0;
     if (drmIoctl(drm, DRM_IOCTL_NVIDIA_GET_DEV_INFO_575, &info))
         rc = -errno;
-    else if (!info.supports_alloc || info.gpu_id != rm->card.gpu_id)
+    else if (info.gpu_id != rm->card.gpu_id)
+        rc = -ENODEV;
+    else if (!info.supports_alloc) {
+        printf("  DRM GET_DEV_INFO supports_alloc=0 (check nvidia_drm modeset)\n");
         rc = -ENOTSUP;
+    }
     if (rc) {
         close(drm);
         return rc;
@@ -235,7 +239,7 @@ int dmabuf_tests(const struct rm_device *rm)
         int export_fd = -1, prime_fd = -1;
         int rc = dmabuf_alloc_vram(rm, handle, size);
         if (!rc)
-            rc = dmabuf_export_vram(rm, drm, handle, size, pitch, true, &export_fd, &prime_fd);
+            rc = dmabuf_export_kms(rm, drm, handle, size, pitch, true, &export_fd, &prime_fd);
         printf("    %-6s", format->name);
         if (rc) {
             printf(" prime=FAIL (%s)", rm_error(rc));

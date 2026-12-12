@@ -44,7 +44,6 @@ static int submit_picture(struct mpeg4_run *run, unsigned slot, unsigned forward
 {
     uint64_t scratch = run->scratch_va, dest = run->surface_va[slot];
     uint64_t forward = run->surface_va[forward_slot], backward = run->surface_va[backward_slot];
-    uint64_t done = run->channel->fence_va + 0x40;
     unsigned fence = run->submitted + 1;
     enum {
         CONTROL = DRF_DEF(C9B0, _SET_CONTROL_PARAMS, _CODEC_TYPE, _MPEG4) |
@@ -73,14 +72,11 @@ static int submit_picture(struct mpeg4_run *run, unsigned slot, unsigned forward
         ADDRESS(SET_PICTURE_CHROMA_OFFSET1, forward),
         ADDRESS(SET_PICTURE_CHROMA_OFFSET2, backward),
         WORD(EXECUTE, DRF_DEF(C9B0, _EXECUTE, _NOTIFY, _DISABLE)),
-        PB_INC(SUBCH_NVDEC, NVC9B0_SEMAPHORE_A, 3), done >> 32, (uint32_t)done, fence,
-        WORD(SEMAPHORE_D, DRF_DEF(C9B0, _SEMAPHORE_D, _OPERATION, _RELEASE)),
     };
 #undef ADDRESS
 #undef WORD
-    _Static_assert(sizeof words <= PB_SLOT_BYTES, "MPEG-4 command slot");
-    int rc = channel_submit(run->channel, words, sizeof words / sizeof *words);
-    return rc ? rc : channel_wait(run->channel, 0x40, fence);
+    _Static_assert(sizeof words <= PB_PICTURE_BYTES, "MPEG-4 command slot");
+    return channel_submit_picture(run->channel, words, sizeof words / sizeof *words, fence);
 }
 
 static int decode_picture(struct mpeg4_run *run, const uint8_t *data, size_t size,
@@ -135,7 +131,7 @@ static int decode_picture(struct mpeg4_run *run, const uint8_t *data, size_t siz
         .vop_fcode_forward = intra ? 1 : vop->fcode_forward,
         .vop_fcode_backward = bidirectional ? vop->fcode_backward : 1,
         .curr_output_memory_layout = 0,
-        /* VDPAU submits both reference picture types with ptype 0 on CFB0. */
+        /* VDPAU submits both reference picture types with ptype 0 on C2B0 and CFB0. */
         .ptype = bidirectional ? GST_MPEG4_B_VOP : GST_MPEG4_I_VOP,
         .rnd = vop->rounding_type,
         .ref_memory_layout = {0, 0},
@@ -276,7 +272,8 @@ int mpeg4_test(struct channel *channel, const char *dir, const char *sample, con
               ? -EINVAL : 0, "check MPEG-4 picture coverage");
     CHECK(dmabuf_display_compare(run.display, run.latest, H_SURFACE + run.latest, run.expected, result),
           "compare final MPEG-4 reference");
-    CHECK(fgetc(run.expected) != EOF || ferror(run.expected) ? -EIO : 0, "check MPEG-4 reference frame count");
+    CHECK(result->frames != run.submitted || fgetc(run.expected) != EOF || ferror(run.expected)
+          ? -EIO : 0, "check MPEG-4 reference frame count");
 done:
     dmabuf_display_close(run.display);
     if (run.scratch.base)

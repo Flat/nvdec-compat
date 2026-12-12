@@ -31,7 +31,6 @@ int compare_tiled_420(FILE *reference, const void *surface, unsigned bytes_per_s
                       struct decode_result *result);
 int compare_tiled_420_4row_gob(FILE *reference, const void *surface, unsigned bytes_per_sample,
                               struct decode_result *result);
-int compare_nv12(FILE *reference, const void *surface, struct decode_result *result);
 int mpeg2_test(struct channel *c, const char *dir, const char *sample, const char *reference,
                bool mpeg1, struct decode_result *result);
 int mpeg4_test(struct channel *channel, const char *dir, const char *sample, const char *reference,

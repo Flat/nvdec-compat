@@ -37,7 +37,6 @@ _Static_assert(sizeof(nvdec_h264_pic_s) <= SLICES, "H.264 setup overlaps slice o
 static int submit_picture(struct h264_run *run, unsigned fence)
 {
     uint64_t scratch = run->scratch_va;
-    uint64_t done = run->channel->fence_va + 0x40;
     if (((scratch + SCRATCH_BYTES - 1) | run->surface_va[0] | run->surface_va[1]) >> 40)
         return -EOVERFLOW;
     enum {
@@ -65,13 +64,10 @@ static int submit_picture(struct h264_run *run, unsigned fence)
         PB_INC(SUBCH_NVDEC, NVC9B0_SET_PICTURE_CHROMA_OFFSET0, SURFACES),
         run->surface_va[0] >> 8, run->surface_va[1] >> 8,
         WORD(EXECUTE, DRF_DEF(C9B0, _EXECUTE, _NOTIFY, _DISABLE)),
-        PB_INC(SUBCH_NVDEC, NVC9B0_SEMAPHORE_A, 3), done >> 32, (uint32_t)done, fence,
-        WORD(SEMAPHORE_D, DRF_DEF(C9B0, _SEMAPHORE_D, _OPERATION, _RELEASE)),
     };
 #undef WORD
-    _Static_assert(sizeof words <= PB_SLOT_BYTES, "H.264 command slot");
-    int rc = channel_submit(run->channel, words, sizeof words / sizeof *words);
-    return rc ? rc : channel_wait(run->channel, 0x40, fence);
+    _Static_assert(sizeof words <= PB_PICTURE_BYTES, "H.264 command slot");
+    return channel_submit_picture(run->channel, words, sizeof words / sizeof *words, fence);
 }
 
 static int decode_slice(struct h264_run *run, GstH264NalParser *parser, GstH264NalUnit *nal)

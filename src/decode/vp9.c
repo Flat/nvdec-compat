@@ -20,7 +20,7 @@ enum {
     PARSER_COUNTS = PARSER_PROBS + 0x5a00, PARSER_PREVIOUS = PARSER_PROBS + 0x8e00,
     PARSER_BSD_CONTROL = 0x48, PARSER_FILTER_ABOVE = 0x4e, PARSER_EXTENSION = 0x41,
     /* Observed reserved5 values for native sampling on GB205. */
-    NATIVE_NV12_LAYOUT = 9, NATIVE_16BIT_LAYOUT = 2,
+    NATIVE_16BIT_LAYOUT = 2,
     H_SCRATCH = 0x70, H_DEST,
     SETUP = 0, TILE = 0x200, PROBS = 0x1000, COUNTS = 0x2000, STATUS = 0x6000,
     SEGMENT_MAP_BYTES = 0x8000, SEGMENT_MAP0 = 0x8000, SEGMENT_MAP1 = SEGMENT_MAP0 + SEGMENT_MAP_BYTES,
@@ -29,7 +29,7 @@ enum {
     FILTER = STREAM + STREAM_CAPACITY, SCRATCH_BYTES = FILTER + 0xcba000,
     /* Filter-region offsets and descriptor extension observed on CFB0 at 640×360. */
     BSD_CONTROL_OFFSET = 0xba00, FILTER_ABOVE_OFFSET = 0xc980,
-    SETUP_EXTENSION_OFFSET = 0x108, SETUP_EXTENSION_VALUE = 6,
+    SETUP_EXTENSION_OFFSET = 0x108,
     /* CFB0 surface selectors observed in reserved1[2]. */
     NV12_SURFACE_SELECTOR = 0, P010_SURFACE_SELECTOR = 3, P012_SURFACE_SELECTOR = 6,
 };
@@ -205,7 +205,7 @@ static int prepare_picture(struct vp9_run *run, const GstVp9FrameHdr *header, co
             desc->refFrameSignBias[i + 1] = header->ref_frame_sign_bias[i];
     }
     if (run->native_mode != VP9_NATIVE_OFF)
-        desc->reserved5 = run->depth == 8 ? NATIVE_NV12_LAYOUT : NATIVE_16BIT_LAYOUT;
+        desc->reserved5 = run->depth == 8 ? run->channel->video.native_nv12 : NATIVE_16BIT_LAYOUT;
 
     nvdec_vp9EntropyProbs_t *probs = (void *)(scratch + PROBS);
     unsigned skip = payload;
@@ -231,7 +231,8 @@ static int prepare_picture(struct vp9_run *run, const GstVp9FrameHdr *header, co
     prepare_segmentation(run, &header->segmentation, desc, probs);
     memset(scratch + STATUS, 0, sizeof(nvdec_status_s));
     memcpy(scratch + SETUP, desc, sizeof *desc);
-    scratch[SETUP_EXTENSION_OFFSET] = run->firmware_parser ? PARSER_EXTENSION : SETUP_EXTENSION_VALUE;
+    scratch[SETUP_EXTENSION_OFFSET] = run->firmware_parser ? PARSER_EXTENSION :
+                                      run->channel->video.vp9_extension;
     /* Application 9 starts at the tiles but counts both headers in stream_len. */
     unsigned copied = bytes - skip;
     memcpy(scratch + STREAM, packet + skip, copied);
@@ -256,60 +257,80 @@ static int submit_picture(struct vp9_run *run, uint64_t dest, const uint64_t ref
         CONTROL = COMMON_CONTROL | DRF_DEF(C9B0, _SET_CONTROL_PARAMS, _CODEC_TYPE, _VP9) |
                   DRF_NUM(C9B0, _SET_CONTROL_PARAMS, _EVENT_TRACE_LOGGING_ON, 1),
     };
-    uint64_t done = channel->fence_va + 0x40;
-#define METHOD(method, word) PB_INC(SUBCH_NVDEC, method, 1), (word)
-#define ADDRESS(method, va) ((NVC46F_DMA_NONINCR_OPCODE_VALUE << 29) | (2u << 16) | (SUBCH_NVDEC << 13) | ((method) >> 2)), (uint32_t)((va) >> 8), (uint32_t)((va) >> 40)
     uint64_t mv_read = scratch + (fence & 1 ? MV_READ : MV_WRITE);
     uint64_t mv_write = scratch + (fence & 1 ? MV_WRITE : MV_READ);
     uint64_t segment_read = scratch + (run->segmentation.map_in_second_buffer ? SEGMENT_MAP1 : SEGMENT_MAP0);
     uint64_t segment_write = scratch + (run->segmentation.map_in_second_buffer ? SEGMENT_MAP0 : SEGMENT_MAP1);
+    struct binding { uint32_t method; uint64_t va; };
+    const struct binding bindings[] = {
+        { NVC9B0_SET_DRV_PIC_SETUP_OFFSET, scratch + SETUP },
+        { NVC9B0_SET_IN_BUF_BASE_OFFSET, scratch + STREAM },
+        { NVC9B0_VP9_SET_TILE_SIZE_BUF_OFFSET, scratch + TILE },
+        { NVC9B0_VP9_SET_PROB_TAB_BUF_OFFSET, scratch + (run->firmware_parser ? PARSER_WORKING : PROBS) },
+        { NVC9B0_VP9_SET_CTX_COUNTER_BUF_OFFSET, scratch + (run->firmware_parser ? PARSER_COUNTS : COUNTS) },
+        { NVC9B0_VP9_SET_SEGMENT_READ_BUF_OFFSET, segment_read },
+        { NVC9B0_VP9_SET_SEGMENT_WRITE_BUF_OFFSET, segment_write },
+        { NVC9B0_VP9_SET_COL_MVREAD_BUF_OFFSET, mv_read },
+        { NVC9B0_VP9_SET_COL_MVWRITE_BUF_OFFSET, mv_write },
+        { NVC9B0_VP9_SET_FILTER_BUFFER_OFFSET, scratch + FILTER },
+        /* The C2B0 capture omits both scratch bindings. */
+        { 0x4dc, channel->video.extra_scratch ? scratch + SCRATCH_4DC : 0 },
+        { NVC9B0_SET_INTRA_TOP_BUF_OFFSET, channel->video.extra_scratch ? scratch + INTRA_TOP : 0 },
+        { NVC9B0_SET_NVDEC_STATUS_OFFSET, scratch + STATUS },
+        { NVC9B0_SET_PICTURE_LUMA_OFFSET3, dest },
+        { NVC9B0_SET_PICTURE_CHROMA_OFFSET3, dest + uv_offset },
+        { NVC9B0_SET_PICTURE_LUMA_OFFSET0, refs[0] },
+        { NVC9B0_SET_PICTURE_CHROMA_OFFSET0, refs[0] + uv_offset },
+        { NVC9B0_SET_PICTURE_LUMA_OFFSET1, refs[1] },
+        { NVC9B0_SET_PICTURE_CHROMA_OFFSET1, refs[1] + uv_offset },
+        { NVC9B0_SET_PICTURE_LUMA_OFFSET2, refs[2] },
+        { NVC9B0_SET_PICTURE_CHROMA_OFFSET2, refs[2] + uv_offset },
+    };
+#define METHOD(method, word) PB_INC(SUBCH_NVDEC, method, 1), (word)
+#define ADDRESS(method, va) ((NVC46F_DMA_NONINCR_OPCODE_VALUE << 29) | (2u << 16) | (SUBCH_NVDEC << 13) | ((method) >> 2)), (uint32_t)((va) >> 8), (uint32_t)((va) >> 40)
     const uint32_t parser_methods[] = {
         METHOD(NVC9B0_SET_APPLICATION_ID, NVC9B0_SET_APPLICATION_ID_ID_VP9_WITH_PARSER),
         METHOD(NVC9B0_SET_PICTURE_INDEX, fence - 1),
         ADDRESS(NVC9B0_VP9_PARSER_SET_PIC_SETUP_OFFSET, scratch + PARSER_SETUP),
         ADDRESS(NVC9B0_VP9_PARSER_SET_PREV_PIC_SETUP_OFFSET, scratch + PARSER_PREVIOUS),
         ADDRESS(NVC9B0_VP9_PARSER_SET_PROB_TAB_BUF_OFFSET, scratch + PARSER_PROBS),
+        METHOD(NVC9B0_SET_CONTROL_PARAMS, PARSER_CONTROL),
     };
     const uint32_t host_methods[] = {
         METHOD(NVC9B0_SET_APPLICATION_ID, NVC9B0_SET_APPLICATION_ID_ID_VP9),
+        METHOD(NVC9B0_SET_CONTROL_PARAMS, CONTROL),
     };
-    const uint32_t methods[] = {
-        METHOD(NVC9B0_SET_CONTROL_PARAMS, run->firmware_parser ? PARSER_CONTROL : CONTROL),
-        ADDRESS(NVC9B0_SET_DRV_PIC_SETUP_OFFSET, scratch + SETUP),
-        ADDRESS(NVC9B0_SET_IN_BUF_BASE_OFFSET, scratch + STREAM),
-        ADDRESS(NVC9B0_VP9_SET_TILE_SIZE_BUF_OFFSET, scratch + TILE),
-        ADDRESS(NVC9B0_VP9_SET_PROB_TAB_BUF_OFFSET, scratch + (run->firmware_parser ? PARSER_WORKING : PROBS)),
-        ADDRESS(NVC9B0_VP9_SET_CTX_COUNTER_BUF_OFFSET, scratch + (run->firmware_parser ? PARSER_COUNTS : COUNTS)),
-        ADDRESS(NVC9B0_VP9_SET_SEGMENT_READ_BUF_OFFSET, segment_read),
-        ADDRESS(NVC9B0_VP9_SET_SEGMENT_WRITE_BUF_OFFSET, segment_write),
-        ADDRESS(NVC9B0_VP9_SET_COL_MVREAD_BUF_OFFSET, mv_read),
-        ADDRESS(NVC9B0_VP9_SET_COL_MVWRITE_BUF_OFFSET, mv_write),
-        ADDRESS(NVC9B0_VP9_SET_FILTER_BUFFER_OFFSET, scratch + FILTER),
-        /* Required for inter pictures on CFB0. The public class header has no name. */
-        ADDRESS(0x4dc, scratch + SCRATCH_4DC),
-        ADDRESS(NVC9B0_SET_INTRA_TOP_BUF_OFFSET, scratch + INTRA_TOP),
-        ADDRESS(NVC9B0_SET_NVDEC_STATUS_OFFSET, scratch + STATUS),
-        ADDRESS(NVC9B0_SET_PICTURE_LUMA_OFFSET3, dest),
-        ADDRESS(NVC9B0_SET_PICTURE_CHROMA_OFFSET3, dest + uv_offset),
-        ADDRESS(NVC9B0_SET_PICTURE_LUMA_OFFSET0, refs[0]),
-        ADDRESS(NVC9B0_SET_PICTURE_CHROMA_OFFSET0, refs[0] + uv_offset),
-        ADDRESS(NVC9B0_SET_PICTURE_LUMA_OFFSET1, refs[1]),
-        ADDRESS(NVC9B0_SET_PICTURE_CHROMA_OFFSET1, refs[1] + uv_offset),
-        ADDRESS(NVC9B0_SET_PICTURE_LUMA_OFFSET2, refs[2]),
-        ADDRESS(NVC9B0_SET_PICTURE_CHROMA_OFFSET2, refs[2] + uv_offset),
-        METHOD(NVC9B0_EXECUTE, DRF_DEF(C9B0, _EXECUTE, _NOTIFY, _DISABLE)),
-        PB_INC(SUBCH_NVDEC, NVC9B0_SEMAPHORE_A, 3), done >> 32, (uint32_t)done, fence,
-        METHOD(NVC9B0_SEMAPHORE_D, DRF_DEF(C9B0, _SEMAPHORE_D, _OPERATION, _RELEASE)),
+    const uint32_t execute[] = {
+        METHOD(NVC9B0_EXECUTE, DRF_DEF(C9B0, _EXECUTE, _NOTIFY, _DISABLE) |
+                               DRF_NUM(C9B0, _EXECUTE, _AWAKEN, !run->firmware_parser)),
     };
-#undef ADDRESS
-#undef METHOD
-    uint32_t words[(sizeof parser_methods + sizeof methods) / sizeof(uint32_t)];
-    _Static_assert(sizeof words <= PB_SLOT_BYTES, "VP9 command slot");
+    uint32_t words[(sizeof parser_methods + sizeof execute) / sizeof(uint32_t) +
+                   3 * (sizeof bindings / sizeof *bindings)];
+    _Static_assert(sizeof words <= PB_PICTURE_BYTES, "VP9 command slot");
     size_t prefix = run->firmware_parser ? sizeof parser_methods : sizeof host_methods;
     memcpy(words, run->firmware_parser ? parser_methods : host_methods, prefix);
-    memcpy(words + prefix / sizeof *words, methods, sizeof methods);
-    int rc = channel_submit(channel, words, (prefix + sizeof methods) / sizeof *words);
-    return rc ? rc : channel_wait(channel, 0x40, fence);
+    size_t count = prefix / sizeof *words;
+    for (size_t i = 0; i < sizeof bindings / sizeof *bindings; ++i) {
+        uint64_t va = bindings[i].va;
+        if (!va)
+            continue;
+        /* VDPAU application 9 binds addresses in a single 256-byte-unit
+         * word on both classes. The firmware parser uses two words. */
+        if (!run->firmware_parser) {
+            if (va >> 40)
+                return -EOVERFLOW;
+            words[count++] = PB_INC(SUBCH_NVDEC, bindings[i].method, 1);
+            words[count++] = va >> 8;
+        } else {
+            const uint32_t address[] = { ADDRESS(bindings[i].method, va) };
+            memcpy(words + count, address, sizeof address);
+            count += sizeof address / sizeof *words;
+        }
+    }
+#undef ADDRESS
+#undef METHOD
+    memcpy(words + count, execute, sizeof execute);
+    return channel_submit_picture(channel, words, count + sizeof execute / sizeof *words, fence);
 }
 
 static int compare_picture(struct vp9_run *run, unsigned index)
@@ -507,6 +528,8 @@ int vp9_test(struct channel *channel, const char *dir, const char *sample, const
     struct vp9_run run = { .channel = channel, .result = result, .depth = depth };
     run.native_mode = display ? native_mode : VP9_NATIVE_OFF;
     run.firmware_parser = run.native_mode != VP9_NATIVE_OFF && run.native_mode != VP9_NATIVE_HOST;
+    if (run.firmware_parser && !channel->video.vp9_firmware_parser)
+        return -ENOTSUP;
     switch (depth) {
     case GST_VP9_BIT_DEPTH_8:
         run.surface_selector = NV12_SURFACE_SELECTOR;

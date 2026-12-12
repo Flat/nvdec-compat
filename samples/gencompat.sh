@@ -13,6 +13,12 @@ for option in "$@"; do
     esac
 done
 
+vdpau_reference() {
+    "$ffmpeg" -v error -nostdin -y -hwaccel vdpau -hwaccel_output_format vdpau \
+        -i "$dir/$1.$2" -map 0:v:0 -an -vf hwdownload,format=nv12 \
+        -fps_mode passthrough -f rawvideo "$dir/$1.vdpau.nv12"
+}
+
 mpeg12() {
     name=$1
     bframes=$2
@@ -30,9 +36,7 @@ mpeg12() {
                 "${BUILD_DIR:-build}/mpeg1_vdpau_ref" "$dir/$name.ts" "$dir/$name.vdpau.nv12"
             )
         else
-            "$ffmpeg" -v error -nostdin -y -hwaccel vdpau -hwaccel_output_format vdpau \
-                -i "$dir/$name.ts" -map 0:v:0 -an -vf hwdownload,format=nv12 \
-                -fps_mode passthrough -f rawvideo "$dir/$name.vdpau.nv12"
+            vdpau_reference "$name" ts
         fi
     fi
 }
@@ -53,9 +57,7 @@ mpeg4() {
     "$ffmpeg" -v error -nostdin -y -c:v mpeg4 -idct xvid -i "$dir/$name.m4v" \
         -pix_fmt nv12 -fps_mode passthrough -f rawvideo "$dir/$name.nv12"
     if "$vdpau"; then
-        "$ffmpeg" -v error -nostdin -y -hwaccel vdpau -hwaccel_output_format vdpau \
-            -i "$dir/$name.m4v" -vf hwdownload,format=nv12 -fps_mode passthrough \
-            -f rawvideo "$dir/$name.vdpau.nv12"
+        vdpau_reference "$name" m4v
     fi
 }
 
@@ -69,6 +71,9 @@ mpeg4 mpeg4-ipb 15 16 2 3
     -f h264 "$dir/h264-ip.h264"
 "$ffmpeg" -v error -nostdin -y -c:v h264 -i "$dir/h264-ip.h264" \
     -pix_fmt nv12 -fps_mode passthrough -f rawvideo "$dir/h264-ip.nv12"
+if "$vdpau"; then
+    vdpau_reference h264-ip h264
+fi
 
 # Progressive Main with one slice and one active past reference.
 "$ffmpeg" -v error -nostdin -y -f lavfi -i 'testsrc2=size=640x360:rate=30' \
@@ -77,6 +82,13 @@ mpeg4 mpeg4-ipb 15 16 2 3
     -f hevc "$dir/hevc-ip.hevc"
 "$ffmpeg" -v error -nostdin -y -c:v hevc -i "$dir/hevc-ip.hevc" \
     -pix_fmt nv12 -fps_mode passthrough -f rawvideo "$dir/hevc-ip.nv12"
+if "$vdpau"; then
+    vdpau_reference hevc-ip hevc
+    # The FATE sample is optional and is prepared separately by genvc1.sh.
+    if [ -f "$dir/vc1-ip.vc1" ]; then
+        vdpau_reference vc1-ip vc1
+    fi
+fi
 
 # One VP8 keyframe followed by visible inter frames with one token partition.
 "$ffmpeg" -v error -nostdin -y -f lavfi -i 'testsrc2=size=640x360:rate=30' \
@@ -159,6 +171,11 @@ vp9_display_order() (
         -pix_fmt nv12 -fps_mode passthrough -f rawvideo "$dir/$name.nv12"
 )
 vp9_display_order
+if "$vdpau"; then
+    for name in vp9-key vp9-inter vp9-display-order vp9-segmentation vp9-tiles; do
+        vdpau_reference "$name" ivf
+    done
+fi
 
 # Moving AV1 samples for the direct inter-frame tests.
 if "$av1_variants"; then

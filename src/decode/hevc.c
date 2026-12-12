@@ -17,10 +17,10 @@ enum {
     STREAM = 0x1000, FILTER = 0x110000, INTRA_TOP = 0x380000,
     AUX_4DC = 0x390000, COLOC = 0x3a0000, SCRATCH_BYTES = 0x3b0000,
     ADDRESS_UNIT = 256,
-    /* CFB0 offsets and per-picture co-located buffer stride for the fixture geometry. */
+    /* Shared offsets and per-picture co-located buffer stride for the fixture geometry. */
     SAO_UNITS = 0x36a, BSD_UNITS = 0x1eba, COLOC_UNITS = 0x40,
+    /* The larger CFB0 scratch regions also fit C2B0 at 640x360. */
     FILTER_ABOVE_UNITS = 0x1f95, SAO_ABOVE_UNITS = 0x251c,
-    CFB0_NATIVE_NV12_SELECTOR = 9,
 };
 
 struct hevc_run {
@@ -42,7 +42,6 @@ _Static_assert(COLOC + SURFACES * COLOC_UNITS * ADDRESS_UNIT <= SCRATCH_BYTES,
 static int submit_picture(struct hevc_run *run, unsigned fence)
 {
     uint64_t scratch = run->scratch_va;
-    uint64_t done = run->channel->fence_va + 0x40;
     enum {
         CONTROL = DRF_DEF(C9B0, _SET_CONTROL_PARAMS, _CODEC_TYPE, _HEVC) |
                   DRF_NUM(C9B0, _SET_CONTROL_PARAMS, _GPTIMER_ON, 1) |
@@ -59,7 +58,7 @@ static int submit_picture(struct hevc_run *run, unsigned fence)
 
 #define WORD(method, value) PB_INC(SUBCH_NVDEC, NVC9B0_##method, 1), (value)
 #define ADDR(method, offset) WORD(method, (scratch + (offset)) / ADDRESS_UNIT)
-    const uint32_t words[] = {
+    const uint32_t setup[] = {
         WORD(SET_APPLICATION_ID, NVC9B0_SET_APPLICATION_ID_ID_HEVC),
         WORD(SET_CONTROL_PARAMS, CONTROL),
         ADDR(SET_DRV_PIC_SETUP_OFFSET, SETUP),
@@ -67,8 +66,12 @@ static int submit_picture(struct hevc_run *run, unsigned fence)
         ADDR(HEVC_SET_SCALING_LIST_OFFSET, SCALING),
         ADDR(HEVC_SET_TILE_SIZES_OFFSET, TILES),
         ADDR(HEVC_SET_FILTER_BUFFER_OFFSET, FILTER),
+    };
+    const uint32_t extra[] = {
         ADDR(SET_INTRA_TOP_BUF_OFFSET, INTRA_TOP),
         PB_INC(SUBCH_NVDEC, SET_AUX_OFFSET, 1), (scratch + AUX_4DC) / ADDRESS_UNIT,
+    };
+    const uint32_t execute[] = {
         ADDR(SET_COLOC_DATA_OFFSET, COLOC),
         ADDR(SET_NVDEC_STATUS_OFFSET, STATUS),
         PB_INC(SUBCH_NVDEC, NVC9B0_SET_PICTURE_LUMA_OFFSET0, SURFACES),
@@ -81,14 +84,20 @@ static int submit_picture(struct hevc_run *run, unsigned fence)
         (run->surface_va[3] + TEST_UV_OFFSET) / ADDRESS_UNIT,
         WORD(EXECUTE, DRF_DEF(C9B0, _EXECUTE, _NOTIFY, _DISABLE) |
                       DRF_NUM(C9B0, _EXECUTE, _AWAKEN, 1)),
-        PB_INC(SUBCH_NVDEC, NVC9B0_SEMAPHORE_A, 3), done >> 32, (uint32_t)done, fence,
-        WORD(SEMAPHORE_D, DRF_DEF(C9B0, _SEMAPHORE_D, _OPERATION, _RELEASE)),
     };
 #undef ADDR
 #undef WORD
-    _Static_assert(sizeof words <= PB_SLOT_BYTES, "HEVC command slot");
-    int rc = channel_submit(run->channel, words, sizeof words / sizeof *words);
-    return rc ? rc : channel_wait(run->channel, 0x40, fence);
+    enum { MAX_BYTES = sizeof setup + sizeof extra + sizeof execute };
+    _Static_assert(MAX_BYTES <= (unsigned)PB_PICTURE_BYTES, "HEVC command slot");
+    uint32_t words[MAX_BYTES / sizeof(uint32_t)];
+    size_t count = sizeof setup / sizeof *words;
+    memcpy(words, setup, sizeof setup);
+    if (run->channel->video.extra_scratch) {
+        memcpy(words + count, extra, sizeof extra);
+        count += sizeof extra / sizeof *words;
+    }
+    memcpy(words + count, execute, sizeof execute);
+    return channel_submit_picture(run->channel, words, count + sizeof execute / sizeof *words, fence);
 }
 
 static int bind_references(struct hevc_run *run, nvdec_hevc_pic_s *desc, const GstH265SliceHdr *slice,
@@ -128,7 +137,8 @@ static int bind_references(struct hevc_run *run, nvdec_hevc_pic_s *desc, const G
     return 0;
 }
 
-static void setup_picture(nvdec_hevc_pic_s *desc, const GstH265SliceHdr *slice, bool idr, unsigned bytes)
+static void setup_picture(nvdec_hevc_pic_s *desc, const struct nvdec_config *video,
+                          const GstH265SliceHdr *slice, bool idr, unsigned bytes)
 {
     const GstH265PPS *pps = slice->pps;
     const GstH265SPS *sps = pps->sps;
@@ -183,11 +193,11 @@ static void setup_picture(nvdec_hevc_pic_s *desc, const GstH265SliceHdr *slice, 
         .slice_segment_header_extension_present_flag = pps->slice_segment_header_extension_present_flag,
         .IDR_picture_flag = idr,
         .RAP_picture_flag = idr,
-        .pattern_id = 2, /* Dither table selector observed in the 8-bit CFB0 trace. */
+        .pattern_id = 2, /* Dither table selector observed in the 8-bit traces. */
         .log2_max_pic_order_cnt_lsb_minus4 = sps->log2_max_pic_order_cnt_lsb_minus4,
         .num_short_term_ref_pic_sets = sps->num_short_term_ref_pic_sets,
-        /* The public header marks this byte reserved. Zero changes the decoded byte layout. */
-        .reserved6 = CFB0_NATIVE_NV12_SELECTOR,
+        /* The byte is reserved in the public header. Follow the class-specific capture. */
+        .reserved6 = video->native_nv12,
         .v1.hevc_main10_444_ext.log2MaxTransformSkipSize = 2,
         .v1.hevc_main10_444_ext.HevcFltAboveOffset = FILTER_ABOVE_UNITS,
         .v1.hevc_main10_444_ext.HevcSaoAboveOffset = SAO_ABOVE_UNITS,
@@ -237,7 +247,7 @@ static int decode_picture(struct hevc_run *run, const GstH265NalUnit *nal, const
         return -ENOTSUP;
     uint8_t *scratch = run->scratch.ptr;
     nvdec_hevc_pic_s *desc = (void *)(scratch + SETUP);
-    setup_picture(desc, slice, idr, START_BYTES + nal->size);
+    setup_picture(desc, &run->channel->video, slice, idr, START_BYTES + nal->size);
     unsigned retained = 0;
     if (!idr) {
         run->result->step = "resolve HEVC reference picture set";

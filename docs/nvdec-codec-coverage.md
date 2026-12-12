@@ -33,7 +33,7 @@ The in-tree [C9B0 method definitions](../open-gpu-doc/classes/video/clc9b0.h) an
 
 | Feature to cover | Current direct coverage |
 | --- | --- |
-| MPEG-1 sequence/picture syntax, MPEG-1 motion-vector precision, full-pel flags and MPEG-1 inverse quantization | Verified progressive I/P/B with the MPEG-1 firmware selector and native NV12 EGL import. The parser forwards full-pel flags. A fixture with those flags set remains open |
+| MPEG-1 sequence/picture syntax, MPEG-1 motion-vector precision, full-pel flags and MPEG-1 inverse quantization | All 36 progressive I/P/B pictures matched VDPAU through native NV12 EGL on GP106 (580.196.11) and GB205 (615.78.08). The parser forwards full-pel flags. A fixture with those flags set remains open |
 | MPEG-2 Simple and Main at profile/level boundaries | Partial. Main-style progressive pictures at one size. Add explicit Simple and level-boundary fixtures |
 | I/P pictures and past reference retention | Verified by `mpeg2-ip.ts`, 36 frames |
 | B pictures, both prediction directions, reference reordering and final drain | Verified by `mpeg1-ipb.ts` and `mpeg2-ipb.ts`, 36 frames each. Targeted broken-link and leading B-picture cases remain open |
@@ -43,7 +43,7 @@ The in-tree [C9B0 method definitions](../open-gpu-doc/classes/video/clc9b0.h) an
 | Field pictures, interlaced frame pictures, top/bottom field order, repeat-first-field and pulldown | Missing in current suite. Reader rejects non-progressive pictures and repeated fields. Historical layout experiments do not verify an interlaced decode/display path |
 | MPEG-2 4:2:2 and profiles beyond Simple/Main | Unknown for target hardware and outside published scope above |
 
-Both MPEG-2 fixtures match VDPAU byte for byte when using `--vdpau-reference`. The default software comparison allows a maximum delta of six. Progressive VRAM decode/reference reuse and direct EGL DMA-BUF sampling were verified separately. [MPEG-2 implementation and layout experiments](mpeg2-nvdec.md) · [TS reader](../src/decode/mpeg2_ts.c)
+Both MPEG-2 fixtures passed native NV12 EGL verification against VDPAU on [GP106 and GB205](rm-portability.md#mpeg-2-on-pascal-and-blackwell). All 72 displayed frames per GPU matched exactly in RGB using the same VRAM surfaces for decode, references and display. Peak RGB deltas against FFmpeg software were 8 for I/P and 9 for I/P/B on both GPUs. [MPEG-2 implementation and layout experiments](mpeg2-nvdec.md) · [TS reader](../src/decode/mpeg2_ts.c)
 
 All 36 MPEG-1 frames match the EGL rendering of the VDPAU reference in display order. The direct suite imports its reconstruction surfaces as native NV12. [MPEG-1 implementation and verification](mpeg1-nvdec.md)
 
@@ -74,7 +74,7 @@ Every verified AV1 fixture uses exact comparisons against dav1d. The moving, seg
 
 ## MPEG-4 Part 2
 
-The direct suite uses two moving 640×360 elementary streams and imports the original NV12 VRAM into EGL. All displayed frames are compared in presentation order. [MPEG-4 Part 2 implementation and verification](mpeg4-nvdec.md)
+The direct suite uses two moving 640×360 elementary streams and imports the original NV12 VRAM into EGL. GP106 on 580.196.11 and GB205 on 615.78.08 each matched VDPAU in display order with zero differing RGB pixels across all 12 Simple and 16 Advanced Simple frames, including ten B-VOPs. [MPEG-4 Part 2 implementation and verification](mpeg4-nvdec.md)
 
 | Feature to cover | Support and fixture notes |
 | --- | --- |
@@ -89,7 +89,7 @@ The direct suite uses two moving 640×360 elementary streams and imports the ori
 
 ## VC-1
 
-The direct suite verifies 12 progressive Advanced Profile pictures from FFmpeg FATE through native NV12 EGL sampling. [VC-1 implementation and verification](vc1-nvdec.md)
+GP106 on 580.196.11 and GB205 on 615.78.08 matched VDPAU on all 12 progressive Advanced Profile pictures from FFmpeg FATE through native NV12 EGL sampling. Each run displayed one I, six coded P and five skipped pictures using two shared VRAM surfaces. [VC-1 implementation and verification](vc1-nvdec.md)
 
 | Feature to cover | Support and fixture notes |
 | --- | --- |
@@ -105,7 +105,7 @@ The direct suite verifies 12 progressive Advanced Profile pictures from FFmpeg F
 
 ## H.264 / AVC
 
-The direct suite verifies 12 progressive Constrained Baseline pictures against FFmpeg through native NV12 EGL sampling of the same VRAM used for decode and prediction. [H.264 decode and EGL notes](h264-nvdec.md)
+GP106 on 580.196.11 and GB205 on 615.78.08 passed all 12 progressive Constrained Baseline pictures (one IDR and eleven P) against VDPAU with zero differing RGB pixels. Native NV12 EGL sampling reused both VRAM surfaces used for decode and prediction. Both VDPAU reference files matched the FFmpeg software reference byte for byte. [H.264 decode and EGL notes](h264-nvdec.md)
 
 | Feature to cover | Support and fixture notes |
 | --- | --- |
@@ -122,7 +122,7 @@ The direct suite verifies 12 progressive Constrained Baseline pictures against F
 
 ## HEVC
 
-The direct suite verifies progressive Main 8-bit 4:2:0 IDR/P, CABAC, short-term reference picture sets and native NV12 EGL import on a 12-frame Annex B fixture. [HEVC implementation and verification](hevc-nvdec.md)
+The direct suite verifies progressive Main 8-bit 4:2:0 IDR/P, CABAC, short-term reference picture sets and native NV12 EGL import on a 12-frame Annex B fixture. GP106 on 580.196.11 and GB205 on 615.78.08 both matched VDPAU with zero differing RGB pixels in all 12 displayed frames, using class-specific picture settings and three shared VRAM surfaces. [HEVC implementation and verification](hevc-nvdec.md)
 
 | Feature to cover | Support and fixture notes |
 | --- | --- |
@@ -154,7 +154,7 @@ The direct suite verifies 12 moving version 0 pictures through native NV12 EGL s
 
 ## VP9
 
-The 640×360 Profile 0 keyframe and all 24 displays of each moving fixture compare byte for byte with libvpx. [Direct VP9 decode notes](vp9-nvdec.md)
+On GP106 / 580.196.11 all 97 Profile 0 displays matched VDPAU and libvpx through native NV12 EGL using application 9. VDPAU and CUVID rejected Profile 2 on this machine. On GB205 the host parser supports the five Profile 0 fixtures. Firmware parsing of the display-order and segmentation fixtures remains open. [Direct VP9 decode notes](vp9-nvdec.md)
 
 | Feature to cover | Fixture notes |
 | --- | --- |

@@ -30,7 +30,7 @@ struct vc1_run {
     uint64_t scratch_va, surface_va[SURFACES];
     GstVC1SeqHdr seq;
     bool have_sequence, have_entry, have_reference;
-    unsigned last_slot, submissions, predicted;
+    unsigned last_slot, submissions;
 };
 
 _Static_assert(sizeof(nvdec_vc1_pic_s) <= SLICES, "VC-1 setup overlaps slice offsets");
@@ -40,7 +40,6 @@ static int submit_picture(struct vc1_run *run, unsigned slot, unsigned ref)
 {
     uint64_t scratch = run->scratch_va;
     uint64_t dest_va = run->surface_va[slot], ref_va = run->surface_va[ref];
-    uint64_t done = run->channel->fence_va + 0x40;
     unsigned fence = ++run->submissions;
     enum {
         CONTROL = DRF_DEF(C9B0, _SET_CONTROL_PARAMS, _CODEC_TYPE, _VC1) |
@@ -74,14 +73,11 @@ static int submit_picture(struct vc1_run *run, unsigned slot, unsigned ref)
         WORD(SET_DISPLAY_BUF_LUMA_OFFSET, dest_va / ADDRESS_UNIT),
         WORD(SET_DISPLAY_BUF_CHROMA_OFFSET, dest_va / ADDRESS_UNIT),
         WORD(EXECUTE, DRF_DEF(C9B0, _EXECUTE, _NOTIFY, _DISABLE)),
-        PB_INC(SUBCH_NVDEC, NVC9B0_SEMAPHORE_A, 3), done >> 32, (uint32_t)done, fence,
-        WORD(SEMAPHORE_D, DRF_DEF(C9B0, _SEMAPHORE_D, _OPERATION, _RELEASE)),
     };
 #undef ADDR
 #undef WORD
-    _Static_assert(sizeof words <= PB_SLOT_BYTES, "VC-1 command slot");
-    int rc = channel_submit(run->channel, words, sizeof words / sizeof *words);
-    return rc ? rc : channel_wait(run->channel, 0x40, fence);
+    _Static_assert(sizeof words <= PB_PICTURE_BYTES, "VC-1 command slot");
+    return channel_submit_picture(run->channel, words, sizeof words / sizeof *words, fence);
 }
 
 /* GStreamer reads the RBSP. NVDEC receives the original bytestream with its start code. */
@@ -130,7 +126,7 @@ static int decode_picture(struct vc1_run *run, const uint8_t *data, size_t size,
         .finterpflag = seq->finterpflag,
         .psf = seq->psf,
         .tileFormat = 1, /* KBL */
-        .maxbframes = 7, /* Advanced-profile value in CFB0 capture. */
+        .maxbframes = 7, /* Advanced-profile value in both C2B0 and CFB0 captures. */
         .dquant = entry->dquant,
         .panscan_flag = entry->panscan_flag,
         .refdist_flag = entry->refdist_flag,
@@ -166,8 +162,7 @@ static int decode_picture(struct vc1_run *run, const uint8_t *data, size_t size,
         return -EIO;
     run->have_reference = true;
     run->last_slot = slot;
-    ++run->result->types[intra ? 1 : 2];
-    run->predicted += !intra && !skipped;
+    ++run->result->types[skipped ? 0 : intra ? 1 : 2];
     return dmabuf_display_compare(run->display, slot, H_SURFACE + slot, run->expected, run->result);
 }
 
@@ -276,8 +271,10 @@ int vc1_test(struct channel *channel, const char *dir, const char *sample, const
     rc = decode_stream(&run, data, size);
     if (rc)
         goto done;
-    CHECK(!result->types[1] || !run.predicted ? -EINVAL : 0, "check VC-1 I/P coverage");
-    CHECK(fgetc(run.expected) != EOF || ferror(run.expected) ? -EIO : 0, "check VC-1 reference frame count");
+    CHECK(!result->types[1] || !result->types[2] || !result->types[0] ? -EINVAL : 0,
+          "check VC-1 I/P/skipped coverage");
+    CHECK(result->frames != run.submissions || fgetc(run.expected) != EOF || ferror(run.expected)
+          ? -EIO : 0, "check VC-1 reference frame count");
 done:
     dmabuf_display_close(run.display);
     if (run.scratch.base)

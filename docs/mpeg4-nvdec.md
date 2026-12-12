@@ -11,17 +11,33 @@ make nvdec_compat compat-samples
 ./build/nvdec_compat --vdpau-reference
 ```
 
+## Pascal and Blackwell traces
+
+The VDPAU archives list the two streams in opposite orders. Matching by filename and picture index gives 12 Simple and 16 Advanced Simple picture pairs. Every NVDEC method sequence matched. All 28 pairs of 4096-byte setup capture windows were byte-identical. The public `nvdec_mpeg4_pic_s` occupies 368 bytes. The window also includes the beginning of the compressed stream at `+0x600`.
+
+| VDPAU setting | GTX 1060 / 580.196.11 | RTX 5070 / 615.78.08 |
+|---|---|---|
+| FIFO / decoder | C06F / C2B0 | CA6F / CFB0 |
+| Application / watchdog | 4 / `0x0effffff` | Same |
+| Control / execute | `0x2044` / 0 | Same |
+| Host acquire | 5 words ending in `0x1001` | 6 words ending in `0x1000` |
+| Picture including acquire and both releases | 45 words | 46 words |
+| Slot / completion release | 1 / `0x101` | Same |
+| Native NV12 modifier for both planes | `0x03000000004fe011` | `0x0300000000606011` |
+
+Both captures use the same reference relationships. The Advanced Simple sequence in decode order was `IPBBPBBPBBIBBPBB`. Every B-VOP bound the older reference at slot 1 and the newer reference at slot 2. Each slot used the same base for its luma and chroma methods. The direct test waits for each submission and checks that the number of displayed frames equals the number submitted after the last reference is presented.
+
 ## Submission and references
 
-1. Open a CFB0 decode channel and select MPEG-4 application 4 and codec type 4. Set the macroblock timer and error concealment bits seen in the VDPAU capture. GStreamer parses VOL and VOP headers for dimensions, time increments, rounding and motion-vector range. NVDEC reads the original start-coded packet, including any headers preceding the VOP. Use one slice and append the 16 zero bytes included in the captured stream length. [NVDEC methods](../open-gpu-doc/classes/video/clc9b0.h) · [MPEG-4 descriptor](../open-gpu-doc/classes/video/nvdec_drv.h#L1213)
+1. Bind the profile’s C2B0 or CFB0 decoder to the channel and select MPEG-4 application 4 and codec type 4. Set the macroblock timer and error concealment bits seen in the VDPAU capture. GStreamer parses VOL and VOP headers for dimensions, time increments, rounding and motion-vector range. NVDEC reads the original start-coded packet, including any headers preceding the VOP. Use one slice and append the 16 zero bytes included in the captured stream length. [NVDEC methods](../open-gpu-doc/classes/video/clc9b0.h) · [MPEG-4 descriptor](../open-gpu-doc/classes/video/nvdec_drv.h#L1213)
 2. Bind the descriptor and bitstream along with picture scratch, history, colocated motion-vector storage and firmware status. The 640×360 capture used `0x400` bytes of picture scratch and `0x7800` bytes of history. The implementation reserves `0x2d400` bytes after the colocated binding, the interval to the first surface in the trace.
 3. Bind destinations to surface index 0. For a P-VOP, bind the most recent reference at index 1. For a B-VOP, bind the past reference at index 1 and future reference at index 2. Compute `trd` from the reference timestamps and `trb` from the past reference to the B timestamp. Use both entries of each array for these progressive B-VOPs, as in the capture.
 4. Retain two references and reuse the third slot for B-VOPs. Present those B-VOPs immediately after decode. A new reference makes the previous pending reference ready for display. Present the final pending reference at end of stream. The decoder waits for the NVDEC fence before each status check. It accepts CFB0 status 8 for B-VOPs only when the expected 920 macroblocks decoded, the error macroblock count is zero, and the slice-header status is zero. The accepted B-VOPs matched the VDPAU reference.
 
 ## NV12 layout and results
 
-The direct path selects KBL and two GOBs per block, with current and reference layout fields set to zero. Bind luma and chroma methods to the same surface base and set the chroma offset in the descriptor. Export each displayed allocation through DRM PRIME and import as NV12 with modifier `0x0300000000606011`, a 640-byte pitch per plane and UV at `0x3c000`. The exact same VRAM serves as the reconstruction, reference and EGL image. [DRM export](../src/dmabuf.c) · [EGL comparison](../src/dmabuf_display.c)
+The direct path selects KBL and two GOBs per block, with current and reference layout fields set to zero. Bind luma and chroma methods to the same surface base and set the chroma offset in the descriptor. Export each displayed allocation through DRM PRIME and import as NV12 with the device-specific modifier above, a 640-byte pitch per plane and UV at `0x3c000`. The exact same VRAM serves as the reconstruction, reference and EGL image. [DRM export](../src/dmabuf.c) · [EGL comparison](../src/dmabuf_display.c)
 
-On the RTX 5070 with driver 615.78.08, both fixtures matched VDPAU with zero differing rendered pixels across all 28 frames. A `DX50`-tagged AVI remux of the Advanced Simple stream produced the same VDPAU reference bytes. The FFmpeg software reference uses its Xvid IDCT. Both fixtures had a maximum rendered RGB channel delta of 6 against software with a limit of 8. A separate Advanced Simple encode at quantizer 4 matched VDPAU exactly but showed isolated larger differences against software on B-VOPs. The software tolerance is specific to the generated regression streams.
+Both GPUs matched their own VDPAU references with zero differing RGB pixels in all 28 frames. The Simple fixture used two EGL imports and Advanced Simple used three. The NV12 reference files from the two machines matched byte for byte. On the GTX 1060, VDPAU also produced identical NV12 bytes from `DX50` and `XVID` AVI remuxes of the Advanced Simple stream. Those remuxes preserve the elementary stream and do not exercise packed DivX syntax. The FFmpeg software reference uses its Xvid IDCT. Both fixtures had a maximum rendered RGB channel delta of 6 against software with a limit of 8. A separate Advanced Simple encode at quantizer 4 matched VDPAU exactly but showed isolated larger differences against software on B-VOPs. The software tolerance is specific to the generated regression streams.
 
 The implemented subset covers coded rectangular I/P/B VOPs with H.263 quantization. DivX 4/5 streams can use this elementary path when they meet those constraints. Packed bitstreams, uncoded VOPs, short headers, quarter-pel, interlacing, custom matrices and legacy DivX 3/MS MPEG-4 require separate coverage.

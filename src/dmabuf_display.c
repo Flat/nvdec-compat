@@ -11,7 +11,6 @@
 #include <stdlib.h>
 #include <sys/mman.h>
 #include <unistd.h>
-#include <nv-ioctl-numbers.h>
 
 struct display_image {
     EGLImageKHR image;
@@ -235,15 +234,12 @@ static int open_reference(struct dmabuf_display *d)
     int rc = channel_sysmem(d->channel, H_DISPLAY_REFERENCE, bytes, &d->reference_memory);
     if (rc)
         return rc;
-    nv_ioctl_export_to_dma_buf_fd_t export = {
-        .fd = -1, .hClient = rm->client, .totalObjects = 1, .numObjects = 1,
-        .totalSize = bytes, .mappingType = NV_DMABUF_EXPORT_MAPPING_TYPE_DEFAULT,
-        .handles = {H_DISPLAY_REFERENCE}, .sizes = {bytes},
-    };
-    rc = rm_ioctl(rm->gpu_fd, NV_ESC_EXPORT_TO_DMABUF_FD, &export, sizeof export);
-    if (rc || export.status)
-        return rc ? rc : (int)export.status;
-    d->reference.prime_fd = export.fd;
+    /* R580 on GP106 rejects NV_ESC_EXPORT_TO_DMABUF_FD for this system
+     * allocation. Use the same NVKMS/PRIME route as the tiled images. */
+    rc = dmabuf_export_kms(rm, d->drm, H_DISPLAY_REFERENCE, bytes, d->pitch, false,
+                            &d->reference.export_fd, &d->reference.prime_fd);
+    if (rc)
+        return rc;
     glUniform1i(glGetUniformLocation(d->program, "referenceHeight"), bytes / RAW_PITCH);
     return import_image(d, &d->reference, bytes);
 }
@@ -425,7 +421,7 @@ int dmabuf_display_compare(struct dmabuf_display *d, unsigned index, NvHandle ha
     if (image->image == EGL_NO_IMAGE_KHR) {
         result->step = "export reconstruction and import in EGL";
         /* The diagnostic R8 view uses a byte pitch. Native EGL uses the actual plane pitch. */
-        rc = dmabuf_export_vram(d->channel->rm, d->drm, handle, d->surface_bytes,
+        rc = dmabuf_export_kms(d->channel->rm, d->drm, handle, d->surface_bytes,
                                 d->native ? d->pitch : RAW_PITCH, d->native,
                                 &image->export_fd, &image->prime_fd);
         if (!rc)

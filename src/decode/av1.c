@@ -399,7 +399,7 @@ int av1_check_plan(const char *dir, unsigned depth)
 static int submit_picture(struct channel *c, uint64_t scratch, const struct av1_bindings *bind,
                           unsigned bytes_per_sample, unsigned fence)
 {
-    uint64_t done = c->fence_va + 0x40, uv = TEST_UV_OFFSET * bytes_per_sample;
+    uint64_t uv = TEST_UV_OFFSET * bytes_per_sample;
     uint64_t display = bind->display ? bind->display : bind->dest;
     enum {
         CONTROL = DRF_DEF(C9B0, _SET_CONTROL_PARAMS, _CODEC_TYPE, _AV1) |
@@ -446,15 +446,12 @@ static int submit_picture(struct channel *c, uint64_t scratch, const struct av1_
         ADDRESS(NVC9B0_SET_DISPLAY_BUF_LUMA_OFFSET, display),
         ADDRESS(NVC9B0_SET_DISPLAY_BUF_CHROMA_OFFSET, display + uv),
         METHOD(NVC9B0_EXECUTE, DRF_DEF(C9B0, _EXECUTE, _NOTIFY, _DISABLE)),
-        PB_INC(SUBCH_NVDEC, NVC9B0_SEMAPHORE_A, 3), done >> 32, (uint32_t)done, fence,
-        METHOD(NVC9B0_SEMAPHORE_D, DRF_DEF(C9B0, _SEMAPHORE_D, _OPERATION, _RELEASE)),
     };
 #undef PLANE_PAIR
 #undef ADDRESS
 #undef METHOD
-    _Static_assert(sizeof words <= PB_SLOT_BYTES, "AV1 picture command slot");
-    int rc = channel_submit(c, words, sizeof words / sizeof *words);
-    return rc ? rc : channel_wait(c, 0x40, fence);
+    _Static_assert(sizeof words <= PB_PICTURE_BYTES, "AV1 picture command slot");
+    return channel_submit_picture(c, words, sizeof words / sizeof *words, fence);
 }
 
 #define CHECK(expr, label) do { result->step = (label); rc = (expr); if (rc) goto done; } while (0)

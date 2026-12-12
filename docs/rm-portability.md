@@ -11,8 +11,120 @@ Select by reported classes and engines. A product name alone is ambiguous.
 Pascal uses the proprietary kernel module. NVIDIA's
 [R580 open module source](https://github.com/NVIDIA/open-gpu-kernel-modules/tree/580.196.11)
 targets Turing and later. Its headers are evidence about the user ABI,
-not proof that a Pascal device accepts a given allocation. No GTX 1060 was
-available for this investigation.
+not proof that a Pascal device accepts a given allocation. The following results include a live GTX 1060 test.
+
+## What the decoder actually varies
+
+The same executable passed 13 common fixtures on each GPU. All 269 displayed
+frames per GPU matched the corresponding VDPAU reference through native
+NV12 EGL with zero differing RGB pixels. The comparison covers MPEG-1,
+MPEG-2, MPEG-4 Part 2, H.264, HEVC, VC-1 and VP9 Profile 0. These results
+apply to the fixture sizes and features in the [coverage matrix](nvdec-codec-coverage.md).
+
+| Decision | GP106 on 580.196.11 | GB205 on 615.78.08 | Selection |
+|---|---|---|---|
+| GPU name control size | 132 | 68 | Driver ABI in [report.c](../src/report.c) |
+| Channel allocation bytes | `0x170` | `0x178` | Driver ABI in [rm_channel_580.h](../src/rm_channel_580.h) |
+| USERD ownership and work notification | C06F maps channel USERD and publishes GPPut | CA6F allocates USERD, publishes GPPut and writes a C661 token | FIFO class in [channel.c](../src/channel.c) |
+| Initial host fence | C06F SEMAPHOREA–D | CA6F SEM_ADDR_LO–SEM_EXECUTE | FIFO class, once per channel |
+| Native NV12 layout byte | 0 | 9 | Decoder class, HEVC `reserved6` and VP9 `reserved5` |
+| Intra-top and `0x4dc` scratch bindings | Omitted | Both bound | Decoder class, HEVC and VP9 |
+| Host-parsed VP9 setup byte `0x108` | 0 | 6 | Decoder class |
+| VP9 firmware parser experiments | Disabled | Enabled on moving single-tile streams | Verified decoder path |
+| Additional test coverage | Common suite | VP8, AV1 and VP9 Profile 2 | Separate test flags in [rm_profile.h](../src/rm_profile.h) |
+| Two-GOB NV12 modifier | `0x03000000004fe011` | `0x0300000000606011` | DRM GET_DEV_INFO at runtime |
+
+[rm_profile.c](../src/rm_profile.c) keeps the tested architecture, implementation,
+driver version and class pair together. It verifies the advertised classes and
+NVDEC0 before enabling submission. Unknown versions remain discovery-only.
+A newly tested driver that uses existing ABIs and classes needs only a new
+validation entry. Check the driver layouts independently before enabling it.
+The matched decoder class supplies one configuration shared by HEVC and VP9.
+The common value of their layout bytes is an observation on two GPUs.
+The meanings of the reserved bits remain unknown.
+
+All eight codec source files use [channel_submit_picture](../src/channel.c).
+It appends one six-word NVDEC release to the command slot, publishes the
+GPFIFO entry and waits for the supplied value at fence offset `0x40`.
+The suite allows one outstanding picture. That wait protects descriptor and
+stream reuse, so the MPEG-1/2 path can omit the vendor's separate slot acquire
+and release. A pipelined implementation must track each slot until the GPU
+has finished reading it. Presentation and prediction can retain a surface longer.
+
+Two experiments distinguish scratch placement from firmware inputs.
+The [HEVC](hevc-nvdec.md) tests pass with the same larger scratch regions
+on both GPUs. Clearing [VP9](vp9-nvdec.md) byte `0x108` on Blackwell
+passed six fixtures but corrupted the multi-tile stream. Keep that byte
+class-specific. The [profile checks](../tests/rm_profile.c) exercise both
+USERD ownership modes on both wire layouts without a GPU. Only the two
+combinations in the table have been run on hardware.
+
+## GTX 1060 6GB hardware results
+
+Fedora 45, proprietary 580.196.11, PCI 10de:1c03, GP106 architecture
+0x130 implementation 6 revision 0xa1. RM reported 105 classes, nine
+engines and NVDEC0 (0x13) with capBits `0100000002000000`.
+
+* VDPAU allocated C06F and C2B0. The channel allocation had a null
+  hUserdMemory[0], 64 ring entries and engine 0x13 at offset 0x80.
+  After BIND and GPFIFO_SCHEDULE, RM_MAP_MEMORY on the subdevice mapped
+  0x200 bytes of the channel itself. The CPU mapping cookie had a 0x200
+  page offset. Keep the offset when computing the GPPut address.
+* Direct channel initialization passed both the host and C2B0 semaphore
+  tests. The first captured host packet used release word 0x01100002
+  (4-byte release with WFI disabled). This differs from the separate
+  callback below. The polling test did not require a non-stall interrupt.
+* The X11 vendor trace batch captured pushbuffers and picture setups for
+  12 inputs across MPEG-2, MPEG-4 Part 2, H.264, HEVC, VC-1 and 8-bit
+  VP9. A separate [MPEG-1 client](mpeg1-nvdec.md#reference-and-results) captured all 36 MPEG-1 pictures. Direct submission has been verified for MPEG-1, MPEG-2, [MPEG-4 Part 2](mpeg4-nvdec.md#pascal-and-blackwell-traces), [H.264](h264-nvdec.md#pascal-and-blackwell-traces), [HEVC](hevc-nvdec.md#pascal-and-blackwell-traces), [VC-1](vc1-nvdec.md#pascal-and-blackwell-traces) and [8-bit VP9](vp9-nvdec.md#pascal-and-blackwell-traces). The tracer used its ring-change fallback on this host.
+* After enabling NVIDIA DRM modesetting, rebuilding the initramfs and
+  rebooting, GET_DEV_INFO reported supports_alloc=1, generic page kind
+  0xfe, generation 0 and sector layout 1. The two-GOB modifier was
+  `0x03000000004fe011`. The [R580 DRM driver](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/580.196.11/kernel-open/nvidia-drm/nvidia-drm-drv.c)
+  had reported supports_alloc=0 before the rebuild.
+* Synthetic VRAM PRIME export succeeded for all eight tested formats.
+  EGL advertised and imported NV12, P010, P012, NV16 and P210 as external
+  images. P016, YUV444 and S416 were unadvertised and returned EGL_BAD_MATCH.
+  This probe checks import only. The MPEG-2 tests below check actual pixels.
+
+## MPEG-2 on Pascal and Blackwell
+
+The VDPAU archives listed the two streams in opposite orders. Matching by
+filename and picture index gave 19 captured submissions per stream on
+each GPU. All 38 pairs had identical NVDEC method sequences and identical
+344-byte [picture setup](../open-gpu-doc/classes/video/nvdec_drv.h) dumps.
+The tracer sizes those dumps using the local MPEG-2 struct. This establishes
+compatibility for these streams without assuming a firmware ABI for other
+codecs or features.
+
+| VDPAU command | GP106 / 580.196.11 | GB205 / 615.78.08 |
+|---|---|---|
+| FIFO / decoder | C06F / C2B0 | CA6F / CFB0 |
+| Application / watchdog / MPEG-2 control | 1 / 0x0fffffff / 0x20d1 | Same |
+| Host acquire header | `0x20048004` | `0x20058017` |
+| Acquire payload in word order | VA high, VA low, previous index, `0x1001` | VA low, VA high, previous index, zero, `0x1000` |
+| Picture packet including acquire | 41 words | 42 words |
+| NVDEC slot / completion releases | 1 / 0x101 | Same |
+| Native NV12 modifier for both planes | `0x03000000004fe011` | `0x0300000000606011` |
+
+VDPAU used host subchannel 4. The serial [compat decoder](../src/decode/mpeg2.c)
+now uses the common completion fence described above. The direct MPEG-2
+picture packet is 30 words on either GPU, including the six-word release.
+No Pascal-specific picture packing was needed.
+
+The full runs used 640×360 moving TS fixtures and three VRAM surfaces per
+stream. The same allocations back prediction and native NV12 EGL imports.
+R580 returned `NV_ERR_NOT_SUPPORTED` (0x56) from
+`NV_ESC_EXPORT_TO_DMABUF_FD` for the linear system-memory **reference**.
+Both GPUs accepted the NVKMS/PRIME route with pitch layout for that
+reference and block-linear layout for the decoded images.
+
+FFmpeg VDPAU downloads on the 1060 matched the 5070 reference files by
+SHA-256. With `--vdpau-reference` the EGL shader found zero differing
+RGB pixels in display order on both machines. The I/P stream contained
+3 I and 33 P pictures. The reordered stream contained 4 I, 9 P and 23 B
+pictures. This compares rendered RGB, including the final delayed anchor.
+The decoded allocation stays in VRAM.
 
 ## Driver ABI on x86-64
 
@@ -29,7 +141,7 @@ The following sizes and offsets are bytes.
 | Class list V2 / engines V2 | 804 / 340 | 804 / 340 | Query, retain existing legacy fallbacks |
 | NVDEC caps V2 / decoder allocation | 12 / 12 | 12 / 12 | R580 calls these BSP, caps V2 command remains 0x801c02 |
 | NV_MEMORY_ALLOCATION_PARAMS | 128 | 128 | Size and alignment fields at 0x40 and 0x48 in both |
-| NV_CHANNEL_ALLOC_PARAMS | 0x170 | 0x178 | Separate channel encoders required |
+| NV_CHANNEL_ALLOC_PARAMS | 0x170 | 0x178 | One initializer with two typed wire layouts |
 | gpFifoOffset / gpFifoEntries | 0x08 / 0x10 | 0x08 / 0x10 | Ring discovery unchanged |
 | hUserdMemory[0] | 0x20 | 0x24 | Handle moves four bytes |
 | userdOffset[0] | 0x40 | 0x48 | Aligned 64-bit field moves eight bytes |
@@ -57,7 +169,7 @@ Addresses below are ELF disassembly addresses before relocation.
   class list. [The table](../src/nvdec_classes.h) includes C3B0, C2B0,
   C1B0, B6B0, B0B0 and A0B0 after C4B0. The local 615.78.08 table at
   0x6d6c0 ends at C4B0. Numeric sorting would also misplace B8B0.
-  The actual GTX 1060 decoder class needs an inventory and allocation trace.
+  The live GTX 1060 inventory and allocation trace agreed on C2B0.
 * The FIFO list includes **PASCAL_CHANNEL_GPFIFO_A (C06F)** at 0x373e2.
   At 0x3583e, C06F selects the callbacks at 0x358b0. Its submit routine
   at 0x34900 writes USERD GPPut at +0x8c for each mapping and returns.
@@ -78,26 +190,22 @@ Addresses below are ELF disassembly addresses before relocation.
 | `0x20010008`, `0` | NON_STALL_INTERRUPT at 0x20, handle zero. Whether required for polling is unknown |
 
 Both have an 8-byte GPFIFO entry and GPPut at 0x8c. Preserve ordering of
-command writes, ring writes and GPPut. The USERD allocation and mapping,
-context DMA, error notifier, VA policy, bind/schedule sequence and NVDEC
-methods still require validation on the target. A matching FIFO class says
+command writes, ring writes and GPPut. The GP106 test confirmed the common context DMA, error notifier, VA and bind/schedule sequence. A matching FIFO class says
 nothing about the decoder's firmware descriptor layout.
 
 ## Design and verification
 
 1. **Driver transport.** Keep version and per-request layouts on the RM
    device. [rm.c](../src/rm.c) now retains the branch for every allocation.
-   [report.c](../src/report.c) handles both GPU name layouts. Next, encode
-   the channel inputs using the appropriate wire struct, with static size
-   and field assertions for each ABI. Test R580 on a newer GPU as a control
+   [report.c](../src/report.c) handles both GPU name layouts. The [R580 channel layout](../src/rm_channel_580.h) has static size and
+   field assertions alongside the checks for modern headers. Test R580 on a newer GPU as a control
    to isolate driver changes.
 2. **Device inventory and submission.** [rm_profile.c](../src/rm_profile.c)
    selects classes from the reported inventory and keeps execution permission
    separate. [channel.c](../src/channel.c) takes the selected FIFO,
-   USERMODE, engine and decoder. Only the previously verified GB205
-   615.78.08 tuple can submit. C06F discovery reports the R580 candidate.
-   Add a C06F backend for USERD setup, ring notification and host fences
-   once the allocation sequence is confirmed. Keep class-specific methods
+   USERMODE, engine and decoder. GB205 on 615.78.08 runs the codec suite. GP106 on
+   580.196.11 runs MPEG-1, MPEG-2, MPEG-4 Part 2, H.264, HEVC, VP9 Profile 0, VC-1 and synthetic DMA-BUF checks.
+   Keep class-specific methods
    out of the driver version checks.
 3. **Memory and display.** Test system memory mapping, then VRAM,
    then DRM export/import independently. Query DRM capabilities even when

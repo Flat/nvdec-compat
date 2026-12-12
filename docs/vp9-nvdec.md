@@ -1,11 +1,39 @@
 # Direct VP9 decode
 
-The compatibility suite decodes generated 640×360 VP9 Profile 0 fixtures into NV12 and moving 10-bit and 12-bit Profile 2 fixtures into P010 and P012 through the NVIDIA kernel driver. It builds the descriptor, probability table and tile record from the IVF input. It requires no saved pushbuffer, VDPAU library or probability capture at runtime. The independent reference is libvpx. The verified target is GeForce RTX 5070, driver 615.78.08 and NVDEC class CFB0.
+The compatibility suite decodes generated 640×360 VP9 Profile 0 fixtures into NV12 and moving 10-bit and 12-bit Profile 2 fixtures into P010 and P012 through the NVIDIA kernel driver. It builds the descriptor, probability table and tile record from the IVF input. It requires no saved pushbuffer, VDPAU library or probability capture at runtime. The default reference is libvpx. The GTX 1060 runs Profile 0 and the RTX 5070 also runs Profile 2.
 
 ```sh
 make nvdec_compat compat-samples
 ./build/nvdec_compat
 ```
+
+## Pascal and Blackwell traces
+
+Use a working VDPAU display to generate the optional Profile 0 reference files. The direct decoder imports the reconstructed VRAM allocations as native NV12 for comparison in display order. No runtime VDPAU calls are needed to read these files.
+
+```sh
+./samples/gencompat.sh --vdpau
+./build/nvdec_compat --vdpau-reference
+```
+
+The same five 640×360 inputs produced 97 pairs of VDPAU picture submissions. The host acquire and the two Blackwell scratch bindings account for the command sequence differences after reassembling split ring entries. The host parser uses a single address word in 256-byte units for each binding on both GPUs. The firmware parser keeps its two-word address packets.
+
+| VDPAU setting | GTX 1060 / 580.196.11 | RTX 5070 / 615.78.08 |
+|---|---|---|
+| FIFO / decoder | C06F / C2B0 | CA6F / CFB0 |
+| Application / control / execute | 9 / `0x12059` / `0x100` | Same |
+| Intra-top `0x4c8` and unnamed `0x4dc` | Absent | Both bound |
+| `reserved5` at byte `0xeb` | 0 | 9 |
+| Setup byte `0x108` outside the 256-byte public struct | 0 | 6 |
+| Native NV12 modifier for both planes | `0x03000000004fe011` | `0x0300000000606011` |
+
+The other differences in the 512-byte setup dumps occurred at `mcomp_filter_type` (byte `0x79`, picture 13 of the moving, segmentation and tiled streams) and `segmentMapTemporalUpdate` (byte `0x82`, pictures 16 and 23 of the segmentation stream). The direct path keeps the same stream-derived values on both classes. Both use the same scratch offsets, host probability adaptation, reference slots and map handling. The public [VP9 descriptor](../open-gpu-doc/classes/video/nvdec_drv.h#L579) calls `reserved5` padding. Its bit meanings and the meaning of byte `0x108` remain unknown.
+
+On Blackwell, setting host-parser setup byte `0x108` to zero produced 35,135 differing RGB pixels across the first two multi-tile displays, followed by a firmware status error. The other six host-parser cases passed. Restoring 6 passed all seven, including 24/24 multi-tile displays. This experiment does not establish what the individual bits mean.
+
+All 97 displayed frames on the GTX 1060 matched VDPAU and libvpx with zero differing RGB pixels. The standalone keyframe accounts for one frame. Each of the moving, display-order, segmentation and multi-tile cases accounts for 24. The display-order stream includes eight hidden pictures subsequently displayed via `show_existing_frame`. Segmentation exercised four map writes, twenty reuses and two temporal updates. The tile test used a 2×2 grid. The VDPAU downloads on both GPUs matched the libvpx files byte for byte.
+
+The GTX 1060 uses application 9 and native EGL for all five cases, including default runs. Its VDPAU and CUVID implementations rejected both Profile 2 streams. The suite skips those depths on this profile. On Blackwell the VDPAU comparison uses application 9 by default. Firmware-parser experiments on the display-order and segmentation inputs reported firmware status errors. Keep the firmware options scoped to the single-tile moving depth tests below.
 
 ## Direct firmware parser and native EGL
 
@@ -28,14 +56,14 @@ Keep one parser state allocation across submissions. Relative to the base passed
 
 ### Native surface layout
 
-The decisive field on this GPU is `nvdec_vp9_pic_s.reserved5` at byte `0xeb`. Use 9 for NV12 and 2 for P010/P012. The public header labels it as padding. The bit meanings and portability to other devices remain unknown. Both applications use KBL, `gob_height=0`, and modifier `0x0300000000606011`. The direct tests retained byte pitches 640/1280 and UV offsets `0x3c000`/`0x78000`. No output copy or custom shader addressing is required. [Direct implementation](../src/decode/vp9.c) · [NVIDIA descriptor](../open-gpu-doc/classes/video/nvdec_drv.h#L579) · [Vulkan trace](vp9-vulkan.md)
+The decisive field on Blackwell is `nvdec_vp9_pic_s.reserved5` at byte `0xeb`. Use 9 for NV12 and 2 for P010/P012. The public header labels it as padding. The bit meanings and portability to other devices remain unknown. Both applications use KBL, `gob_height=0`, and modifier `0x0300000000606011`. The direct tests retained byte pitches 640/1280 and UV offsets `0x3c000`/`0x78000`. No output copy or custom shader addressing is required. [Direct implementation](../src/decode/vp9.c) · [NVIDIA descriptor](../open-gpu-doc/classes/video/nvdec_drv.h#L579) · [Vulkan trace](vp9-vulkan.md)
 
 ## Build the picture inputs for application 9
 
 1. Read the VP90 IVF packet and parse the uncompressed header with GStreamer. This path accepts 8-bit Profile 0 and 10/12-bit Profile 2 4:2:0 keyframes and inter pictures at 640×360. The 2×2 grid is verified at 8 bits.
 2. Start from the selected saved frame context, or reset to the default probabilities on a keyframe. Decode the boolean-coded compressed header and apply forward probability updates to a working copy. Pack the result into `nvdec_vp9EntropyProbs_t`. The NVIDIA layout splits off the ninth intra-mode probability and pads coefficient records to four bytes. [VP9 bitstream specification](https://storage.googleapis.com/downloads.webmproject.org/docs/vp9/vp9-bitstream-specification-v0.7-20170222-draft.pdf) · [Probability packing](../src/decode/vp9_probs.c)
 3. Begin the bitstream DMA buffer at the first tile byte after both headers. The descriptor's `stream_len` contains the full packet size as observed in the trace. Leave the rest of the input allocation zeroed. Write the firmware tile geometry as little-endian 16-bit widths and heights in 64×64 superblocks. The single-tile fixtures use one pair with width 10 and height 6.
-4. Fill `nvdec_vp9_pic_s` with frame dimensions, strides in samples, quantizer and filter parameters, bit depth and the decoded transform mode. The fixed filter subregion offsets and the byte at descriptor offset `0x108` come from the 640×360 CFB0 capture. The purpose of that extra byte is unknown. [NVIDIA VP9 descriptor](../open-gpu-doc/classes/video/nvdec_drv.h#L579)
+4. Fill `nvdec_vp9_pic_s` with frame dimensions, strides in samples, quantizer and filter parameters, bit depth and the decoded transform mode. Use the same filter subregion offsets on both classes and the class-specific byte at `0x108` from the table above. The purpose of that extra byte is unknown. [NVIDIA VP9 descriptor](../open-gpu-doc/classes/video/nvdec_drv.h#L579)
 
 ## Submit and verify
 
@@ -45,7 +73,7 @@ The decisive field on this GPU is `nvdec_vp9_pic_s.reserved5` at byte `0xeb`. Us
 | `SET_DRV_PIC_SETUP_OFFSET`, `SET_IN_BUF_BASE_OFFSET`, `VP9_SET_TILE_SIZE_BUF_OFFSET` | Bind the picture descriptor, tile payload and tile geometry |
 | `VP9_SET_PROB_TAB_BUF_OFFSET`, `VP9_SET_CTX_COUNTER_BUF_OFFSET` | Bind the working probability table and the GPU-written symbol counters |
 | `VP9_SET_SEGMENT_*_BUF_OFFSET`, `VP9_SET_COL_MV*_BUF_OFFSET` | Bind the saved segmentation map and its update destination. Alternate between previous-picture motion vectors and the current picture’s motion-vector destination |
-| `VP9_SET_FILTER_BUFFER_OFFSET`, `SET_INTRA_TOP_BUF_OFFSET`, `SET_NVDEC_STATUS_OFFSET`, method `0x4dc` | Bind filtering, intra-top and status buffers. The public header does not name `0x4dc`. The inter path requires a valid writable address there |
+| `VP9_SET_FILTER_BUFFER_OFFSET`, `SET_INTRA_TOP_BUF_OFFSET`, `SET_NVDEC_STATUS_OFFSET`, method `0x4dc` | Bind filtering, intra-top and status buffers. The public header does not name `0x4dc`. The Blackwell inter path requires a valid writable address there. Pascal omits both intra-top and `0x4dc` |
 | `SET_PICTURE_LUMA_OFFSETn`, `SET_PICTURE_CHROMA_OFFSETn` | Slots 0–2 read LAST, GOLDEN and ALTREF, and slot 3 writes the current frame. The UV plane starts at `0x3c000` for NV12 and `0x78000` for P010 and P012 in a shared KBL allocation. The plane pitches are 640 and 1,280 bytes respectively |
 | `EXECUTE`, semaphore methods | Launch and wait. Check firmware status before detiling and comparing both planes |
 

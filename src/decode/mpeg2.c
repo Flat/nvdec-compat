@@ -40,35 +40,20 @@ static int submit_mpeg_picture(struct channel *c, uint32_t index, bool mpeg1,
 {
     if ((picture_va | stream_va | dest_va | forward_va | backward_va) >> 40)
         return -EOVERFLOW;
-    uint64_t slot_va = c->fence_va + 0x20;
-    uint64_t done_va = c->fence_va + 0x40;
     enum {
         COMMON_CONTROL =
             DRF_NUM(C9B0, _SET_CONTROL_PARAMS, _GPTIMER_ON, 1) |
             DRF_NUM(C9B0, _SET_CONTROL_PARAMS, _ERR_CONCEAL_ON, 1) |
             DRF_NUM(C9B0, _SET_CONTROL_PARAMS, _ERROR_FRM_IDX, 1) |
             DRF_NUM(C9B0, _SET_CONTROL_PARAMS, _MBTIMER_ON, 1),
-        /* The CA6F header omits bit 12. C46F names it for the same SEM_EXECUTE method. */
-        SLOT_ACQUIRE =
-            DRF_DEF(CA6F, _SEM_EXECUTE, _OPERATION, _ACQUIRE) |
-            DRF_DEF(CA6F, _SEM_EXECUTE, _PAYLOAD_SIZE, _32BIT) |
-            DRF_DEF(C46F, _SEM_EXECUTE, _ACQUIRE_SWITCH_TSG, _EN),
-        SLOT_RELEASE =
-            DRF_DEF(C9B0, _SEMAPHORE_D, _OPERATION, _RELEASE) |
-            DRF_DEF(C9B0, _SEMAPHORE_D, _STRUCTURE_SIZE, _FOUR),
-        COMPLETION_RELEASE = SLOT_RELEASE |
-            DRF_DEF(C9B0, _SEMAPHORE_D, _AWAKEN_ENABLE, _TRUE),
     };
     _Static_assert((COMMON_CONTROL | NVC9B0_SET_CONTROL_PARAMS_CODEC_TYPE_MPEG2) == 0x20d1 &&
-                   (COMMON_CONTROL | NVC9B0_SET_CONTROL_PARAMS_CODEC_TYPE_MPEG1) == 0x20d0 &&
-                   SLOT_ACQUIRE == 0x1000 &&
-                   SLOT_RELEASE == 1 && COMPLETION_RELEASE == 0x101,
-                   "MPEG-2 semaphore and control payloads from the trace");
+                   (COMMON_CONTROL | NVC9B0_SET_CONTROL_PARAMS_CODEC_TYPE_MPEG1) == 0x20d0,
+                   "MPEG-1/2 control payloads from the trace");
     uint32_t control = COMMON_CONTROL | (mpeg1
         ? DRF_DEF(C9B0, _SET_CONTROL_PARAMS, _CODEC_TYPE, _MPEG1)
         : DRF_DEF(C9B0, _SET_CONTROL_PARAMS, _CODEC_TYPE, _MPEG2));
     const uint32_t words[] = {
-        PB_INC(SUBCH_HOST,  NVCA6F_SEM_ADDR_LO, 5),           (uint32_t)slot_va, slot_va >> 32, index - 1, 0, SLOT_ACQUIRE,
         PB_INC(SUBCH_NVDEC, NVC9B0_SET_CONTROL_PARAMS, 1),           control,
         PB_INC(SUBCH_NVDEC, NVC9B0_SET_IN_BUF_BASE_OFFSET, 1),       stream_va >> 8,
         PB_INC(SUBCH_NVDEC, NVC9B0_SET_DRV_PIC_SETUP_OFFSET, 1),     picture_va >> 8,
@@ -81,21 +66,9 @@ static int submit_mpeg_picture(struct channel *c, uint32_t index, bool mpeg1,
         PB_INC(SUBCH_NVDEC, NVC9B0_SET_PICTURE_CHROMA_OFFSET2, 1),   backward_va >> 8,
         PB_INC(SUBCH_NVDEC, NVC9B0_SET_PICTURE_INDEX, 1),            index,
         PB_INC(SUBCH_NVDEC, NVC9B0_EXECUTE, 1),                      DRF_DEF(C9B0, _EXECUTE, _NOTIFY, _DISABLE),
-        PB_INC(SUBCH_NVDEC, NVC9B0_SEMAPHORE_A, 3),                  slot_va >> 32, (uint32_t)slot_va, index,
-        PB_INC(SUBCH_NVDEC, NVC9B0_SEMAPHORE_D, 1),                  SLOT_RELEASE,
-        PB_INC(SUBCH_NVDEC, NVC9B0_SEMAPHORE_A, 3),                  done_va >> 32, (uint32_t)done_va, index,
-        PB_INC(SUBCH_NVDEC, NVC9B0_SEMAPHORE_D, 1),                  COMPLETION_RELEASE,
     };
-    _Static_assert(sizeof words <= PB_SLOT_BYTES, "MPEG-2 command slot");
-    int rc = channel_submit(c, words, sizeof words / sizeof *words);
-    return rc ? rc : channel_wait(c, 0x40, index);
-}
-
-static int compare_picture(struct dmabuf_display *display, const rm_mapping *surface,
-                           unsigned slot, FILE *expected, struct decode_result *result)
-{
-    return display ? dmabuf_display_compare(display, slot, H_SURFACE + slot, expected, result)
-                   : compare_nv12(expected, surface[slot].ptr, result);
+    _Static_assert(sizeof words <= PB_PICTURE_BYTES, "MPEG-2 command slot");
+    return channel_submit_picture(c, words, sizeof words / sizeof *words, index);
 }
 
 #define CHECK(expr, label) do { result->step = (label); rc = (expr); if (rc) goto done; } while (0)
@@ -104,7 +77,7 @@ int mpeg2_test(struct channel *c, const char *dir, const char *sample, const cha
                bool mpeg1, struct decode_result *result)
 {
     /* Each suite case uses a fresh RM client/channel so handles and fences start clean. */
-    rm_mapping picture = {0}, stream = {0}, surface[SURFACE_COUNT] = {0};
+    rm_mapping picture = {0}, stream = {0};
     uint64_t picture_va, stream_va, va[SURFACE_COUNT];
     struct mpeg2_reader reader = {0};
     struct mpeg2_picture parsed;
@@ -129,20 +102,14 @@ int mpeg2_test(struct channel *c, const char *dir, const char *sample, const cha
     CHECK(channel_map(c, H_PICTURE, SETUP_BYTES, DMA_DEFER_TLB | DMA_4KB, &picture_va), "map picture setup");
     CHECK(channel_map(c, H_STREAM, STREAM_BYTES, DMA_DEFER_TLB | DMA_4KB | DMA_COHERENT, &stream_va), "map bitstream");
     for (unsigned i = 0; i < SURFACE_COUNT; ++i) {
-        if (mpeg1) {
-            CHECK(dmabuf_alloc_vram(c->rm, H_SURFACE + i, VRAM_SURFACE_BYTES), "allocate MPEG-1 VRAM");
-            CHECK(channel_map(c, H_SURFACE + i, VRAM_SURFACE_BYTES, DMA_DEFER_TLB | DMA_4KB,
-                              &va[i]), "map MPEG-1 VRAM");
-        } else {
-            CHECK(channel_surface(c, H_SURFACE + i, TEST_SURFACE_BYTES, &surface[i], &va[i]),
-                  "allocate surface");
-        }
+        CHECK(dmabuf_alloc_vram(c->rm, H_SURFACE + i, VRAM_SURFACE_BYTES), "allocate MPEG VRAM");
+        CHECK(channel_map(c, H_SURFACE + i, VRAM_SURFACE_BYTES, DMA_DEFER_TLB | DMA_4KB,
+                          &va[i]), "map MPEG VRAM");
     }
     CHECK(channel_invalidate(c), "invalidate GPU TLB");
-    if (mpeg1)
-        CHECK(dmabuf_display_open(&display, c, TEST_WIDTH, TEST_HEIGHT, TEST_UV_OFFSET, 8,
-                                  SURFACE_COUNT, VRAM_SURFACE_BYTES, &result->display_native_modifier,
-                                  true, false), "open MPEG-1 EGL renderer");
+    CHECK(dmabuf_display_open(&display, c, TEST_WIDTH, TEST_HEIGHT, TEST_UV_OFFSET, 8,
+                              SURFACE_COUNT, VRAM_SURFACE_BYTES, &result->display_native_modifier,
+                              true, false), "open MPEG EGL renderer");
     const uint32_t init[] = {
         PB_INC(SUBCH_NVDEC, NVC9B0_SET_APPLICATION_ID, 1), NVC9B0_SET_APPLICATION_ID_ID_MPEG12,
         PB_INC(SUBCH_NVDEC, NVC9B0_SET_WATCHDOG_TIMER, 1), 0x0fffffff,
@@ -168,10 +135,10 @@ int mpeg2_test(struct channel *c, const char *dir, const char *sample, const cha
                                    va[forward], va[backward]), "submit/wait picture");
         ++result->types[type];
         if (type == MPEG2_PICTURE_B) {
-            CHECK(compare_picture(display, surface, dest, expected, result), "compare B picture");
+            CHECK(dmabuf_display_compare(display, dest, H_SURFACE + dest, expected, result), "compare B picture");
         } else {
             if (latest >= 0)
-                CHECK(compare_picture(display, surface, latest, expected, result), "compare anchor picture");
+                CHECK(dmabuf_display_compare(display, latest, H_SURFACE + latest, expected, result), "compare anchor picture");
             older = latest;
             latest = dest;
         }
@@ -180,15 +147,15 @@ int mpeg2_test(struct channel *c, const char *dir, const char *sample, const cha
     CHECK(mpeg1 && (!result->types[1] || !result->types[2] || !result->types[3]) ? -EINVAL : 0,
           "check MPEG-1 I/P/B coverage");
     CHECK(latest < 0 ? -EINVAL : 0, "check final anchor");
-    CHECK(compare_picture(display, surface, latest, expected, result), "compare final anchor");
-    CHECK(fgetc(expected) != EOF || ferror(expected) ? -EIO : 0, "check reference frame count");
+    CHECK(dmabuf_display_compare(display, latest, H_SURFACE + latest, expected, result), "compare final anchor");
+    CHECK(result->frames != index || fgetc(expected) != EOF || ferror(expected) ? -EIO : 0, "check reference frame count");
 done:
     dmabuf_display_close(display);
     if (expected)
         fclose(expected);
     free(path);
     free(reader.data);
-    rm_mapping *maps[] = { &picture, &stream, &surface[0], &surface[1], &surface[2] };
+    rm_mapping *maps[] = { &picture, &stream };
     for (size_t i = 0; i < sizeof maps / sizeof *maps; ++i)
         if (maps[i]->base)
             munmap(maps[i]->base, maps[i]->maplen);

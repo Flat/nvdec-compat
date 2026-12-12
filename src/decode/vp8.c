@@ -74,7 +74,6 @@ static int initialize_context(struct vp8_run *run)
 static int submit_picture(struct vp8_run *run, unsigned slot, bool key)
 {
     uint64_t base = run->scratch_va;
-    uint64_t done = run->channel->fence_va + 0x40;
     unsigned fence = run->submitted + 1;
     enum {
         CONTROL = DRF_DEF(C9B0, _SET_CONTROL_PARAMS, _CODEC_TYPE, _VP8) |
@@ -114,14 +113,11 @@ static int submit_picture(struct vp8_run *run, unsigned slot, bool key)
         ADDRESS(SET_PICTURE_LUMA_OFFSET3, pictures[VP8_CURR_FRAME_SFC]),
         ADDRESS(SET_PICTURE_CHROMA_OFFSET3, pictures[VP8_CURR_FRAME_SFC] + TEST_UV_OFFSET),
         WORD(EXECUTE, DRF_DEF(C9B0, _EXECUTE, _NOTIFY, _DISABLE)),
-        PB_INC(SUBCH_NVDEC, NVC9B0_SEMAPHORE_A, 3), done >> 32, (uint32_t)done, fence,
-        WORD(SEMAPHORE_D, DRF_DEF(C9B0, _SEMAPHORE_D, _OPERATION, _RELEASE)),
     };
 #undef ADDRESS
 #undef WORD
-    _Static_assert(sizeof words <= PB_SLOT_BYTES, "VP8 command slot");
-    int rc = channel_submit(run->channel, words, sizeof words / sizeof *words);
-    return rc ? rc : channel_wait(run->channel, 0x40, fence);
+    _Static_assert(sizeof words <= PB_PICTURE_BYTES, "VP8 command slot");
+    return channel_submit_picture(run->channel, words, sizeof words / sizeof *words, fence);
 }
 
 static void update_references(struct vp8_run *run, const GstVp8FrameHdr *header, unsigned slot)

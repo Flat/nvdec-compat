@@ -1,8 +1,10 @@
 # MPEG-2 through NVIDIA RM and NVDEC
 
-A frame is dispatched by writing NVDEC methods into a GPU-visible pushbuffer, publishing a GPFIFO entry, updating USERD, and ringing the channel doorbell. The frame launch is NVDEC method `0x300` (`EXECUTE`). RM ioctls establish the channel and mappings that carry those writes.
+A frame is dispatched by writing NVDEC methods into a GPU-visible pushbuffer, publishing a GPFIFO entry, updating USERD, and ringing the channel doorbell on channels that require it. The frame launch is NVDEC method `0x300` (`EXECUTE`). RM ioctls establish the channel and mappings that carry those writes.
 
 The sequence below was captured on an RTX 5070 with NVIDIA driver 615.78.08. The standalone decoder uses the NVIDIA kernel driver for decoding and CPU readback for NV12. It was verified with the display environment and `LD_PRELOAD` unset.
+
+The [compat decoder](../src/decode/mpeg2.c) samples native VRAM DMA-BUFs with EGL. On GTX 1060 with 580.196.11, publishing GPPut suffices. See the [channel comparison](rm-portability.md#what-the-decoder-actually-varies) for the USERD and initialization differences. Both GPUs use the same serial picture packet.
 
 ## Implement the decoder
 
@@ -38,7 +40,7 @@ After the deferred maps and before the first GPU access to them, send device con
 
 Use slot 0 for the destination. For I-pictures pass the destination in both unused reference slots. For P-pictures pass the latest I/P anchor in both. For B-pictures pass the older anchor in slot 1 and the newer anchor in slot 2. Within each slot the luma and chroma methods both receive the same surface base. The descriptor selects the plane offsets. Keep all buffer VAs valid through completion and retain reference surfaces through their last use.
 
-Submit the rows below in order. `index` starts at 1 and increments for every coded picture. `slot` and `done` are 16-byte-aligned locations in the fence page at `+0x20` and `+0x40`. Initialize both to zero.
+The table records the Blackwell VDPAU sequence. `index` starts at 1 and increments for every coded picture. `slot` and `done` are 16-byte-aligned locations in the fence page at `+0x20` and `+0x40`. Initialize both to zero.
 
 | Commands | Arguments and reason |
 | --- | --- |
@@ -49,6 +51,8 @@ Submit the rows below in order. `index` starts at 1 and increments for every cod
 | `SET_PICTURE_INDEX`, then `EXECUTE` | `index`, then zero (`NOTIFY_DISABLE`). Launch the picture. |
 | `SEMAPHORE_A/B/C`, then `SEMAPHORE_D` | Slot **byte** VA high/low, `index`, then `1` (release, four-word structure). Publish the new slot value. |
 | `SEMAPHORE_A/B/C`, then `SEMAPHORE_D` | Done **byte** VA high/low, `index`, then `0x101` (release with awaken enabled). Signal the completion point the CPU polls. |
+
+For the serial compatibility suite, omit the host acquire and slot release. After `EXECUTE`, [channel_submit_picture](../src/channel.c) appends just the done release with payload `1` in `SEMAPHORE_D` and waits for `index` before reusing the input. This keeps one picture in flight and uses the same packet on C06F and CA6F. Keep separate slot synchronization if several pictures can be outstanding.
 
 To publish a command segment, write the words into the command slot for the current PUT index. Write its GPFIFO entry as two dwords. The first is the low command VA with bits 1:0 clear. The second is `((va >> 32) & 0xff) | (word_count << 10)`. The command address here is a byte VA with a 40-bit field. Keep one entry free and wait for GET before overwriting unread entries. Advance PUT modulo 64. Use a store fence before writing `Nvca6fControl.GPPut` at USERD `+0x8c` and another before writing the work-submit token to USERMODE `+0x90`. On the tested x86-64 path the barrier is `sfence`. GPU GET is at USERD `+0x88`. [Blackwell host definitions](../open-gpu-kernel-modules/src/common/sdk/nvidia/inc/class/clca6f.h) · [C46F acquire flag](../open-gpu-doc/classes/host/clc46f.h)
 
