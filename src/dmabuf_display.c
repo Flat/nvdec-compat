@@ -117,8 +117,9 @@ static GLuint display_program(bool native)
         "  vec2 p = gl_FragCoord.xy / vec2(textureSize(videoBytes, 0));\n"
         "  vec3 actual = texture(videoBytes, p).rgb;\n"
         "  vec3 expected = texture(referenceBytes, p).rgb;\n"
-        "  bool equalRGB = all(equal(round(actual * 255.0), round(expected * 255.0)));\n"
-        "  color = showReference ? vec4(expected, 1.0) : vec4(actual, equalRGB ? 1.0 : 0.0);\n"
+        "  vec3 delta = abs(round(actual * 255.0) - round(expected * 255.0));\n"
+        "  float maxDelta = max(delta.r, max(delta.g, delta.b));\n"
+        "  color = showReference ? vec4(expected, 1.0) : vec4(actual, 1.0 - maxDelta / 255.0);\n"
         "}\n";
     GLuint vs = shader(GL_VERTEX_SHADER, vertex);
     GLuint fs = shader(GL_FRAGMENT_SHADER, native ? native_fragment : fragment);
@@ -450,8 +451,12 @@ int dmabuf_display_compare(struct dmabuf_display *d, unsigned index, NvHandle ha
     if (glGetError() != GL_NO_ERROR)
         return -EIO;
     unsigned different = 0;
-    for (size_t i = 3; i < d->rgba_bytes; i += 4)
-        different += d->rgba[i] != 255;
+    for (size_t i = 3; i < d->rgba_bytes; i += 4) {
+        unsigned delta = 255u - d->rgba[i];
+        different += delta != 0;
+        if (d->native && delta > result->max_delta)
+            result->max_delta = delta;
+    }
     bool show = d->show_mismatch && different && !result->different;
     result->different += different;
     if (show) {

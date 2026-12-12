@@ -1,5 +1,7 @@
 #include "codec.h"
 #include "mpeg2_ts.h"
+#include "dmabuf.h"
+#include "dmabuf_display.h"
 
 #include <errno.h>
 #include <stdlib.h>
@@ -32,7 +34,7 @@ static int set_surface_layout(nvdec_mpeg2_pic_s *picture)
     return 0;
 }
 
-static int submit_mpeg2_picture(struct channel *c, uint32_t index,
+static int submit_mpeg_picture(struct channel *c, uint32_t index, bool mpeg1,
                                uint64_t picture_va, uint64_t stream_va,
                                uint64_t dest_va, uint64_t forward_va, uint64_t backward_va)
 {
@@ -41,8 +43,7 @@ static int submit_mpeg2_picture(struct channel *c, uint32_t index,
     uint64_t slot_va = c->fence_va + 0x20;
     uint64_t done_va = c->fence_va + 0x40;
     enum {
-        MPEG2_CONTROL =
-            DRF_DEF(C9B0, _SET_CONTROL_PARAMS, _CODEC_TYPE, _MPEG2) |
+        COMMON_CONTROL =
             DRF_NUM(C9B0, _SET_CONTROL_PARAMS, _GPTIMER_ON, 1) |
             DRF_NUM(C9B0, _SET_CONTROL_PARAMS, _ERR_CONCEAL_ON, 1) |
             DRF_NUM(C9B0, _SET_CONTROL_PARAMS, _ERROR_FRM_IDX, 1) |
@@ -58,12 +59,17 @@ static int submit_mpeg2_picture(struct channel *c, uint32_t index,
         COMPLETION_RELEASE = SLOT_RELEASE |
             DRF_DEF(C9B0, _SEMAPHORE_D, _AWAKEN_ENABLE, _TRUE),
     };
-    _Static_assert(MPEG2_CONTROL == 0x20d1 && SLOT_ACQUIRE == 0x1000 &&
+    _Static_assert((COMMON_CONTROL | NVC9B0_SET_CONTROL_PARAMS_CODEC_TYPE_MPEG2) == 0x20d1 &&
+                   (COMMON_CONTROL | NVC9B0_SET_CONTROL_PARAMS_CODEC_TYPE_MPEG1) == 0x20d0 &&
+                   SLOT_ACQUIRE == 0x1000 &&
                    SLOT_RELEASE == 1 && COMPLETION_RELEASE == 0x101,
                    "MPEG-2 semaphore and control payloads from the trace");
+    uint32_t control = COMMON_CONTROL | (mpeg1
+        ? DRF_DEF(C9B0, _SET_CONTROL_PARAMS, _CODEC_TYPE, _MPEG1)
+        : DRF_DEF(C9B0, _SET_CONTROL_PARAMS, _CODEC_TYPE, _MPEG2));
     const uint32_t words[] = {
-        PB_INC(SUBCH_HOST_ACQUIRE, NVCA6F_SEM_ADDR_LO, 5),           (uint32_t)slot_va, slot_va >> 32, index - 1, 0, SLOT_ACQUIRE,
-        PB_INC(SUBCH_NVDEC, NVC9B0_SET_CONTROL_PARAMS, 1),           MPEG2_CONTROL,
+        PB_INC(SUBCH_HOST,  NVCA6F_SEM_ADDR_LO, 5),           (uint32_t)slot_va, slot_va >> 32, index - 1, 0, SLOT_ACQUIRE,
+        PB_INC(SUBCH_NVDEC, NVC9B0_SET_CONTROL_PARAMS, 1),           control,
         PB_INC(SUBCH_NVDEC, NVC9B0_SET_IN_BUF_BASE_OFFSET, 1),       stream_va >> 8,
         PB_INC(SUBCH_NVDEC, NVC9B0_SET_DRV_PIC_SETUP_OFFSET, 1),     picture_va >> 8,
         PB_INC(SUBCH_NVDEC, NVC9B0_SET_SLICE_OFFSETS_BUF_OFFSET, 1), (picture_va + SLICE_TABLE_OFFSET) >> 8,
@@ -85,10 +91,17 @@ static int submit_mpeg2_picture(struct channel *c, uint32_t index,
     return rc ? rc : channel_wait(c, 0x40, index);
 }
 
+static int compare_picture(struct dmabuf_display *display, const rm_mapping *surface,
+                           unsigned slot, FILE *expected, struct decode_result *result)
+{
+    return display ? dmabuf_display_compare(display, slot, H_SURFACE + slot, expected, result)
+                   : compare_nv12(expected, surface[slot].ptr, result);
+}
+
 #define CHECK(expr, label) do { result->step = (label); rc = (expr); if (rc) goto done; } while (0)
 
 int mpeg2_test(struct channel *c, const char *dir, const char *sample, const char *reference,
-               struct decode_result *result)
+               bool mpeg1, struct decode_result *result)
 {
     /* Each suite case uses a fresh RM client/channel so handles and fences start clean. */
     rm_mapping picture = {0}, stream = {0}, surface[SURFACE_COUNT] = {0};
@@ -97,6 +110,8 @@ int mpeg2_test(struct channel *c, const char *dir, const char *sample, const cha
     struct mpeg2_picture parsed;
     char *path = NULL;
     FILE *expected = NULL;
+    struct dmabuf_display *display = NULL;
+    enum { VRAM_SURFACE_BYTES = 0x60000 };
     int rc, next, older = -1, latest = -1;
     uint32_t index = 0;
     result->step = "open fixture";
@@ -108,22 +123,35 @@ int mpeg2_test(struct channel *c, const char *dir, const char *sample, const cha
         goto done;
     }
     CHECK(mpeg2_read_ts(path, &reader), "parse transport stream");
+    reader.mpeg1 = mpeg1;
     CHECK(channel_sysmem(c, H_PICTURE, SETUP_BYTES, &picture), "allocate picture setup");
     CHECK(channel_sysmem(c, H_STREAM, STREAM_BYTES, &stream), "allocate bitstream");
     CHECK(channel_map(c, H_PICTURE, SETUP_BYTES, DMA_DEFER_TLB | DMA_4KB, &picture_va), "map picture setup");
     CHECK(channel_map(c, H_STREAM, STREAM_BYTES, DMA_DEFER_TLB | DMA_4KB | DMA_COHERENT, &stream_va), "map bitstream");
-    for (unsigned i = 0; i < SURFACE_COUNT; ++i)
-        CHECK(channel_surface(c, H_SURFACE + i, TEST_SURFACE_BYTES, &surface[i], &va[i]), "allocate surface");
+    for (unsigned i = 0; i < SURFACE_COUNT; ++i) {
+        if (mpeg1) {
+            CHECK(dmabuf_alloc_vram(c->rm, H_SURFACE + i, VRAM_SURFACE_BYTES), "allocate MPEG-1 VRAM");
+            CHECK(channel_map(c, H_SURFACE + i, VRAM_SURFACE_BYTES, DMA_DEFER_TLB | DMA_4KB,
+                              &va[i]), "map MPEG-1 VRAM");
+        } else {
+            CHECK(channel_surface(c, H_SURFACE + i, TEST_SURFACE_BYTES, &surface[i], &va[i]),
+                  "allocate surface");
+        }
+    }
     CHECK(channel_invalidate(c), "invalidate GPU TLB");
+    if (mpeg1)
+        CHECK(dmabuf_display_open(&display, c, TEST_WIDTH, TEST_HEIGHT, TEST_UV_OFFSET, 8,
+                                  SURFACE_COUNT, VRAM_SURFACE_BYTES, &result->display_native_modifier,
+                                  true, false), "open MPEG-1 EGL renderer");
     const uint32_t init[] = {
         PB_INC(SUBCH_NVDEC, NVC9B0_SET_APPLICATION_ID, 1), NVC9B0_SET_APPLICATION_ID_ID_MPEG12,
         PB_INC(SUBCH_NVDEC, NVC9B0_SET_WATCHDOG_TIMER, 1), 0x0fffffff,
     };
-    CHECK(channel_submit(c, init, sizeof init / sizeof *init), "select MPEG-2");
+    CHECK(channel_submit(c, init, sizeof init / sizeof *init), "select MPEG-1/2 application");
     while ((next = mpeg2_next_picture(&reader, &parsed)) > 0) {
         unsigned type = parsed.setup.picture_coding_type;
         if ((type == MPEG2_PICTURE_P && latest < 0) || (type == MPEG2_PICTURE_B && older < 0))
-            CHECK(-EINVAL, "missing MPEG-2 references");
+            CHECK(-EINVAL, "missing MPEG-1/2 references");
         int dest = 0;
         while (dest == older || dest == latest)
             ++dest;
@@ -136,23 +164,26 @@ int mpeg2_test(struct channel *c, const char *dir, const char *sample, const cha
         CHECK(bytes < 0 ? bytes : 0, "copy slices");
         parsed.setup.stream_len = bytes;
         memcpy(picture.ptr, &parsed.setup, sizeof parsed.setup);
-        CHECK(submit_mpeg2_picture(c, ++index, picture_va, stream_va, va[dest],
+        CHECK(submit_mpeg_picture(c, ++index, mpeg1, picture_va, stream_va, va[dest],
                                    va[forward], va[backward]), "submit/wait picture");
         ++result->types[type];
         if (type == MPEG2_PICTURE_B) {
-            CHECK(compare_nv12(expected, surface[dest].ptr, result), "compare B picture");
+            CHECK(compare_picture(display, surface, dest, expected, result), "compare B picture");
         } else {
             if (latest >= 0)
-                CHECK(compare_nv12(expected, surface[latest].ptr, result), "compare anchor picture");
+                CHECK(compare_picture(display, surface, latest, expected, result), "compare anchor picture");
             older = latest;
             latest = dest;
         }
     }
     CHECK(next, "parse picture");
+    CHECK(mpeg1 && (!result->types[1] || !result->types[2] || !result->types[3]) ? -EINVAL : 0,
+          "check MPEG-1 I/P/B coverage");
     CHECK(latest < 0 ? -EINVAL : 0, "check final anchor");
-    CHECK(compare_nv12(expected, surface[latest].ptr, result), "compare final anchor");
+    CHECK(compare_picture(display, surface, latest, expected, result), "compare final anchor");
     CHECK(fgetc(expected) != EOF || ferror(expected) ? -EIO : 0, "check reference frame count");
 done:
+    dmabuf_display_close(display);
     if (expected)
         fclose(expected);
     free(path);

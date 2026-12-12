@@ -13,6 +13,14 @@
 #include <sys/mman.h>
 
 enum {
+    /* CFB0 firmware indexes five 0xf00-byte probability slots from one base.
+     * Its working table and counters must alias the matching method bindings. */
+    PARSER_SETUP = 0x900, PARSER_PROBS = 0x40000,
+    PARSER_DEFAULTS = PARSER_PROBS + 0x3c00, PARSER_WORKING = PARSER_PROBS + 0x4b00,
+    PARSER_COUNTS = PARSER_PROBS + 0x5a00, PARSER_PREVIOUS = PARSER_PROBS + 0x8e00,
+    PARSER_BSD_CONTROL = 0x48, PARSER_FILTER_ABOVE = 0x4e, PARSER_EXTENSION = 0x41,
+    /* Observed reserved5 values for native sampling on GB205. */
+    NATIVE_NV12_LAYOUT = 9, NATIVE_16BIT_LAYOUT = 2,
     H_SCRATCH = 0x70, H_DEST,
     SETUP = 0, TILE = 0x200, PROBS = 0x1000, COUNTS = 0x2000, STATUS = 0x6000,
     SEGMENT_MAP_BYTES = 0x8000, SEGMENT_MAP0 = 0x8000, SEGMENT_MAP1 = SEGMENT_MAP0 + SEGMENT_MAP_BYTES,
@@ -43,6 +51,8 @@ struct vp9_run {
     uint64_t scratch_va, va[MAX_RECONSTRUCTIONS];
     bool hidden[MAX_RECONSTRUCTIONS], tile_grid[MAX_RECONSTRUCTIONS];
     unsigned slots[VP9_REFS], decoded, depth, surface_selector;
+    enum vp9_native_mode native_mode;
+    bool firmware_parser;
     bool previous_key, previous_show;
     int8_t ref_deltas[4], mode_deltas[2];
     struct {
@@ -101,7 +111,7 @@ static int prepare_tiles(struct vp9_tile_geometry *geometry, const GstVp9FrameHd
     return 0;
 }
 
-_Static_assert((64 + 1) * (4 + 1) * sizeof(struct vp9_tile_geometry) <= PROBS - TILE, "VP9 tile scratch");
+_Static_assert((64 + 1) * (4 + 1) * sizeof(struct vp9_tile_geometry) <= PARSER_SETUP - TILE, "VP9 tile scratch");
 
 static void prepare_segmentation(struct vp9_run *run, const GstVp9SegmentationInfo *seg,
                                  nvdec_vp9_pic_s *desc, nvdec_vp9EntropyProbs_t *probs)
@@ -135,6 +145,15 @@ static void prepare_segmentation(struct vp9_run *run, const GstVp9SegmentationIn
     memcpy(probs->mb_segment_tree_probs, run->segmentation.tree, sizeof run->segmentation.tree);
     memcpy(probs->segment_pred_probs, run->segmentation.prediction, sizeof run->segmentation.prediction);
 }
+
+/* CFB0 parser setup prefix observed in Vulkan Video submissions. */
+struct vp9_parser_setup {
+    uint32_t compressed_bytes, uncompressed_bytes;
+    uint32_t reserved[2], flags;
+};
+
+_Static_assert(PARSER_SETUP + sizeof(struct vp9_parser_setup) <= PROBS, "VP9 parser setup");
+_Static_assert(PARSER_COUNTS + sizeof(nvdec_vp9EntropyCounts_t) <= PARSER_PREVIOUS, "VP9 parser counters");
 
 static int prepare_picture(struct vp9_run *run, const GstVp9FrameHdr *header, const uint8_t *packet,
                            uint32_t bytes, const nvdec_vp9EntropyProbs_t *saved, nvdec_vp9_pic_s *desc)
@@ -185,18 +204,40 @@ static int prepare_picture(struct vp9_run *run, const GstVp9FrameHdr *header, co
         for (unsigned i = 0; i < 3; ++i)
             desc->refFrameSignBias[i + 1] = header->ref_frame_sign_bias[i];
     }
+    if (run->native_mode != VP9_NATIVE_OFF)
+        desc->reserved5 = run->depth == 8 ? NATIVE_NV12_LAYOUT : NATIVE_16BIT_LAYOUT;
+
     nvdec_vp9EntropyProbs_t *probs = (void *)(scratch + PROBS);
-    *probs = *saved;
-    rc = vp9_update_probabilities(probs, packet + first_partition, header->first_partition_size, desc);
-    if (rc)
-        return rc;
+    unsigned skip = payload;
+    if (run->firmware_parser) {
+        skip = run->native_mode == VP9_NATIVE_OMIT ? first_partition : 0;
+        struct vp9_parser_setup *parser = (void *)(scratch + PARSER_SETUP);
+        *parser = (struct vp9_parser_setup){
+            .compressed_bytes = header->first_partition_size,
+            .uncompressed_bytes = first_partition - skip,
+            .flags = 0x40, /* Captured value. Individual bits are undocumented. */
+        };
+        desc->stream_len = (bytes - skip + 255u) & ~255u;
+        desc->resolutionChange = !run->decoded;
+        desc->Vp9BsdCtrlOffset = PARSER_BSD_CONTROL;
+        desc->v1.Vp9FltAboveOffset = PARSER_FILTER_ABOVE;
+    } else {
+        *probs = *saved;
+        rc = vp9_update_probabilities(probs, packet + first_partition, header->first_partition_size, desc);
+        if (rc)
+            return rc;
+        memset(scratch + COUNTS, 0, STATUS - COUNTS);
+    }
     prepare_segmentation(run, &header->segmentation, desc, probs);
-    memset(scratch + COUNTS, 0, STATUS - COUNTS + sizeof(nvdec_status_s));
+    memset(scratch + STATUS, 0, sizeof(nvdec_status_s));
     memcpy(scratch + SETUP, desc, sizeof *desc);
-    scratch[SETUP_EXTENSION_OFFSET] = SETUP_EXTENSION_VALUE;
-    /* The input starts at the tile. Firmware stream_len includes both headers. */
-    memcpy(scratch + STREAM, packet + payload, bytes - payload);
-    memset(scratch + STREAM + bytes - payload, 0, payload);
+    scratch[SETUP_EXTENSION_OFFSET] = run->firmware_parser ? PARSER_EXTENSION : SETUP_EXTENSION_VALUE;
+    /* Application 9 starts at the tiles but counts both headers in stream_len. */
+    unsigned copied = bytes - skip;
+    memcpy(scratch + STREAM, packet + skip, copied);
+    memset(scratch + STREAM + copied, 0, desc->stream_len - copied);
+    if (run->native_mode == VP9_NATIVE_ZERO)
+        memset(scratch + STREAM, 0, first_partition);
     return 0;
 }
 
@@ -206,10 +247,13 @@ static int submit_picture(struct vp9_run *run, uint64_t dest, const uint64_t ref
     uint64_t scratch = run->scratch_va;
     unsigned uv_offset = TEST_UV_OFFSET * (run->depth > GST_VP9_BIT_DEPTH_8 ? 2 : 1);
     enum {
-        CONTROL = DRF_DEF(C9B0, _SET_CONTROL_PARAMS, _CODEC_TYPE, _VP9) |
+        COMMON_CONTROL =
                   DRF_NUM(C9B0, _SET_CONTROL_PARAMS, _GPTIMER_ON, 1) |
                   DRF_NUM(C9B0, _SET_CONTROL_PARAMS, _ERR_CONCEAL_ON, 1) |
-                  DRF_NUM(C9B0, _SET_CONTROL_PARAMS, _MBTIMER_ON, 1) |
+                  DRF_NUM(C9B0, _SET_CONTROL_PARAMS, _MBTIMER_ON, 1),
+        /* Application 0x11 uses low nibble 1 in the captured control word. */
+        PARSER_CONTROL = COMMON_CONTROL | DRF_NUM(C9B0, _SET_CONTROL_PARAMS, _CODEC_TYPE, 1),
+        CONTROL = COMMON_CONTROL | DRF_DEF(C9B0, _SET_CONTROL_PARAMS, _CODEC_TYPE, _VP9) |
                   DRF_NUM(C9B0, _SET_CONTROL_PARAMS, _EVENT_TRACE_LOGGING_ON, 1),
     };
     uint64_t done = channel->fence_va + 0x40;
@@ -219,14 +263,23 @@ static int submit_picture(struct vp9_run *run, uint64_t dest, const uint64_t ref
     uint64_t mv_write = scratch + (fence & 1 ? MV_WRITE : MV_READ);
     uint64_t segment_read = scratch + (run->segmentation.map_in_second_buffer ? SEGMENT_MAP1 : SEGMENT_MAP0);
     uint64_t segment_write = scratch + (run->segmentation.map_in_second_buffer ? SEGMENT_MAP0 : SEGMENT_MAP1);
-    const uint32_t words[] = {
+    const uint32_t parser_methods[] = {
+        METHOD(NVC9B0_SET_APPLICATION_ID, NVC9B0_SET_APPLICATION_ID_ID_VP9_WITH_PARSER),
+        METHOD(NVC9B0_SET_PICTURE_INDEX, fence - 1),
+        ADDRESS(NVC9B0_VP9_PARSER_SET_PIC_SETUP_OFFSET, scratch + PARSER_SETUP),
+        ADDRESS(NVC9B0_VP9_PARSER_SET_PREV_PIC_SETUP_OFFSET, scratch + PARSER_PREVIOUS),
+        ADDRESS(NVC9B0_VP9_PARSER_SET_PROB_TAB_BUF_OFFSET, scratch + PARSER_PROBS),
+    };
+    const uint32_t host_methods[] = {
         METHOD(NVC9B0_SET_APPLICATION_ID, NVC9B0_SET_APPLICATION_ID_ID_VP9),
-        METHOD(NVC9B0_SET_CONTROL_PARAMS, CONTROL),
+    };
+    const uint32_t methods[] = {
+        METHOD(NVC9B0_SET_CONTROL_PARAMS, run->firmware_parser ? PARSER_CONTROL : CONTROL),
         ADDRESS(NVC9B0_SET_DRV_PIC_SETUP_OFFSET, scratch + SETUP),
         ADDRESS(NVC9B0_SET_IN_BUF_BASE_OFFSET, scratch + STREAM),
         ADDRESS(NVC9B0_VP9_SET_TILE_SIZE_BUF_OFFSET, scratch + TILE),
-        ADDRESS(NVC9B0_VP9_SET_PROB_TAB_BUF_OFFSET, scratch + PROBS),
-        ADDRESS(NVC9B0_VP9_SET_CTX_COUNTER_BUF_OFFSET, scratch + COUNTS),
+        ADDRESS(NVC9B0_VP9_SET_PROB_TAB_BUF_OFFSET, scratch + (run->firmware_parser ? PARSER_WORKING : PROBS)),
+        ADDRESS(NVC9B0_VP9_SET_CTX_COUNTER_BUF_OFFSET, scratch + (run->firmware_parser ? PARSER_COUNTS : COUNTS)),
         ADDRESS(NVC9B0_VP9_SET_SEGMENT_READ_BUF_OFFSET, segment_read),
         ADDRESS(NVC9B0_VP9_SET_SEGMENT_WRITE_BUF_OFFSET, segment_write),
         ADDRESS(NVC9B0_VP9_SET_COL_MVREAD_BUF_OFFSET, mv_read),
@@ -250,8 +303,12 @@ static int submit_picture(struct vp9_run *run, uint64_t dest, const uint64_t ref
     };
 #undef ADDRESS
 #undef METHOD
+    uint32_t words[(sizeof parser_methods + sizeof methods) / sizeof(uint32_t)];
     _Static_assert(sizeof words <= PB_SLOT_BYTES, "VP9 command slot");
-    int rc = channel_submit(channel, words, sizeof words / sizeof *words);
+    size_t prefix = run->firmware_parser ? sizeof parser_methods : sizeof host_methods;
+    memcpy(words, run->firmware_parser ? parser_methods : host_methods, prefix);
+    memcpy(words + prefix / sizeof *words, methods, sizeof methods);
+    int rc = channel_submit(channel, words, (prefix + sizeof methods) / sizeof *words);
     return rc ? rc : channel_wait(channel, 0x40, fence);
 }
 
@@ -294,9 +351,11 @@ static int decode_picture(struct vp9_run *run, const uint8_t *packet, uint32_t b
     if (context >= VP9_CONTEXTS)
         return -EINVAL;
     if (key || header.error_resilient_mode) {
-        vp9_reset_probabilities(&run->contexts[0]);
-        for (unsigned i = 1; i < VP9_CONTEXTS; ++i)
-            run->contexts[i] = run->contexts[0];
+        if (!run->firmware_parser) {
+            vp9_reset_probabilities(&run->contexts[0]);
+            for (unsigned i = 1; i < VP9_CONTEXTS; ++i)
+                run->contexts[i] = run->contexts[0];
+        }
         memset(run->adapted, 0, sizeof run->adapted);
         memset(&run->segmentation, 0, sizeof run->segmentation);
         memset((uint8_t *)run->scratch.ptr + SEGMENT_MAP0, 0, 2 * SEGMENT_MAP_BYTES);
@@ -351,7 +410,7 @@ static int decode_picture(struct vp9_run *run, const uint8_t *packet, uint32_t b
     }
     result->vp9_inter += !key;
     result->vp9_loaded_adapted += !key && run->adapted[context];
-    if (header.refresh_frame_context) {
+    if (!run->firmware_parser && header.refresh_frame_context) {
         const nvdec_vp9EntropyProbs_t *working = (const void *)(scratch + PROBS);
         if (header.frame_parallel_decoding_mode) {
             saved->a = working->a;
@@ -443,9 +502,11 @@ static int decode_ivf(struct vp9_run *run, FILE *input)
 
 #define CHECK(expr, what) do { result->step = (what); rc = (expr); if (rc) goto done; } while (0)
 int vp9_test(struct channel *channel, const char *dir, const char *sample, const char *reference,
-             unsigned depth, bool display, bool native_display, bool show_mismatch, struct decode_result *result)
+             unsigned depth, bool display, enum vp9_native_mode native_mode, bool show_mismatch, struct decode_result *result)
 {
     struct vp9_run run = { .channel = channel, .result = result, .depth = depth };
+    run.native_mode = display ? native_mode : VP9_NATIVE_OFF;
+    run.firmware_parser = run.native_mode != VP9_NATIVE_OFF && run.native_mode != VP9_NATIVE_HOST;
     switch (depth) {
     case GST_VP9_BIT_DEPTH_8:
         run.surface_selector = NV12_SURFACE_SELECTOR;
@@ -471,11 +532,13 @@ int vp9_test(struct channel *channel, const char *dir, const char *sample, const
     CHECK(run.parser ? 0 : -ENOMEM, "create VP9 parser");
     CHECK(channel_sysmem(channel, H_SCRATCH, SCRATCH_BYTES, &run.scratch), "allocate VP9 scratch");
     memset(run.scratch.ptr, 0, SCRATCH_BYTES);
+    if (run.firmware_parser)
+        vp9_reset_probabilities((void *)((uint8_t *)run.scratch.ptr + PARSER_DEFAULTS));
     CHECK(channel_map(channel, H_SCRATCH, SCRATCH_BYTES, DMA_4KB | DMA_COHERENT, &run.scratch_va), "map VP9 scratch");
     if (display)
         CHECK(dmabuf_display_open(&run.display, channel, TEST_WIDTH, TEST_HEIGHT,
                                   TEST_UV_OFFSET * (depth > 8 ? 2 : 1), depth, MAX_RECONSTRUCTIONS, run.surface_bytes,
-                                  &result->display_native_modifier, native_display, show_mismatch), "open VP9 DMA-BUF renderer");
+                                  &result->display_native_modifier, native_mode != VP9_NATIVE_OFF, show_mismatch), "open VP9 DMA-BUF renderer");
     for (unsigned i = 0; i < MAX_RECONSTRUCTIONS; ++i) {
         if (display) {
             CHECK(dmabuf_alloc_vram(channel->rm, H_DEST + i, run.surface_bytes), "allocate exportable VP9 VRAM");

@@ -11,7 +11,6 @@
      ((uint32_t)(subch) << 13) | ((uint32_t)(method) >> 2))
 #define SUBCH_HOST 0u
 #define SUBCH_NVDEC 2u
-#define SUBCH_HOST_ACQUIRE 4u
 
 enum {
     SYS_NONCONTIGUOUS = DRF_DEF(OS02, _FLAGS, _PHYSICALITY, _NONCONTIGUOUS),

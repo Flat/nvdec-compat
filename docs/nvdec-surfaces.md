@@ -6,9 +6,9 @@ NVIDIA documents six direct block-linear CUDA array formats and sizes the regist
 
 | Codec | Chroma | Bits per component | Lossless surface for export | Documented NVDEC block-linear decode/DPB format family |
 | --- | --- | --- | --- | --- |
-| MPEG-1 | 4:2:0 | 8 | NV12 | `NV12_Opaque` |
+| MPEG-1 | 4:2:0 | 8 | NV12 | `NV12_Opaque`. Direct I/P/B decode, reference reads and native NV12 EGL import verified |
 | MPEG-2 | 4:2:0 | 8 | NV12 | `NV12_Opaque`. Kernel-only NV12 decode, references and DMA-BUF import verified |
-| MPEG-4 Part 2 | 4:2:0 | 8 | NV12 | `NV12_Opaque` |
+| MPEG-4 Part 2 | 4:2:0 | 8 | NV12 | `NV12_Opaque`. Direct progressive I/P/B decode, reference reads and native NV12 EGL import verified |
 | VC-1 | 4:2:0 | 8 | NV12 | `NV12_Opaque`. Direct progressive Advanced Profile decode, prediction and EGL import verified |
 | VP8 | 4:2:0 | 8 | NV12 | `NV12_Opaque`. Direct version 0 decode, reference reads and native NV12 EGL import verified |
 | H.264 AVC Baseline/Main/High | 4:2:0 | 8 | NV12 | `NV12_Opaque`. Direct NV12 decode, prediction and EGL import verified for progressive Constrained Baseline I/P |
@@ -32,7 +32,7 @@ The opaque names omit the SDK's `cudaVideoSurfaceFormat_` prefix. The export for
 
 The checked-in firmware headers show a common picture-level `tileFormat`/`tileformat` and `gob_height` pattern for MPEG-2, MPEG-4, VC-1, H.264, HEVC, VP8 and VP9, with TBL, KBL and Tile16x16 selector comments. AV1 lists TBL and KBL. These fields are useful for tracing a shared reconstruction layout. The headers provide no per-codec modifier matrix, and the older HEVC descriptor even comments its chroma field as 4:2:0. Blackwell 4:2:2 and 4:4:4 need the actual firmware parameter blocks and plane addressing used by the driver. [Firmware picture structs](../open-gpu-doc/classes/video/nvdec_drv.h)
 
-The kernel-only prototype verifies progressive MPEG-2 on the RTX 5070 with KBL, `gob_height=0`, and the uncompressed modifier `DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(0, 1, 2, 6, 1)`. The same VRAM surfaces serve as decode targets, prediction references and EGL-imported DMA-BUFs. The exact modifier has only been verified for the tested layout. VP9 at 8/10/12 bits shares decode/reference VRAM with an EGL-imported R8 byte view. The GLES shader interprets the tiled bytes directly. Native VP9 YUV imports with the generic block-linear modifier differed from the reference. EGL uses a different intra-GOB order for 8- and 16-bit luma. [VP9 DMA-BUF rendering](vp9-nvdec.md#zero-copy-dma-buf-rendering) [Native EGL sampling](vp9-nvdec.md#native-vp9-dma-buf-layout-investigation) [MPEG-2 implementation and results](mpeg2-nvdec.md)
+The kernel-only prototype verifies progressive MPEG-2 on the RTX 5070 with KBL, `gob_height=0`, and the uncompressed modifier `DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(0, 1, 2, 6, 1)`. The same VRAM surfaces serve as decode targets, prediction references and EGL-imported DMA-BUFs. The exact modifier has only been verified for the tested layout. VP9 at 8/10/12 bits shares decode/reference VRAM with an EGL-imported R8 byte view. The GLES shader interprets the tiled bytes directly. Both direct VP9 applications also verified native NV12/P010/P012 EGL imports with this modifier and descriptor byte 0xeb set to 9/2/2. [VP9 DMA-BUF rendering](vp9-nvdec.md#zero-copy-dma-buf-rendering) [Native EGL sampling](vp9-nvdec.md#direct-firmware-parser-and-native-egl) [MPEG-2 implementation and results](mpeg2-nvdec.md)
 
 A DMA-BUF descriptor needs offsets, pitches and a modifier that describe the allocation exactly. The consumer must support that FourCC/modifier pair. In particular:
 

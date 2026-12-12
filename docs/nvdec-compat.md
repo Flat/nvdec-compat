@@ -34,7 +34,9 @@ This is a render-time snapshot. GPU-only mappings, unfamiliar channel or packet 
 
 | Case | Verification |
 | --- | --- |
+| MPEG-1 I/P/B | A 36-frame moving 640×360 transport stream shares the MPEG-2 parser, channel submission and reference ordering. The suite imports the decode/reference surfaces directly as native NV12 in EGL. The rendered comparison is exact against VDPAU and allows an RGB per-channel delta of 8 against software FFmpeg. [MPEG-1 decode and EGL notes](mpeg1-nvdec.md) |
 | MPEG-2 I/P and I/P/B | Two 36-frame moving 640×360 transport streams. Each case opens a clean channel, verifies host and NVDEC semaphores, decodes via RM, and compares every NV12 byte in display order. The FFmpeg software reference allows a maximum per-sample delta of 6 for these fixtures, to accommodate differences in MPEG-2 reconstruction and rounding. The report also gives the exact differing-byte count and the observed maximum. |
+| MPEG-4 Part 2 I/P and I/P/B | Two moving 640×360 elementary streams exercise Simple and Advanced Simple. The suite uses the original VRAM allocations for decode, references and native EGL. It checks every displayed frame against FFmpeg with an RGB per-channel limit of 8, or against VDPAU with an exact RGB comparison. [MPEG-4 Part 2 decode and EGL notes](mpeg4-nvdec.md) |
 | H.264 I/P | A 12-frame progressive 640×360 Constrained Baseline Annex B stream. Direct NVDEC decode and prediction share two NV12 VRAM surfaces with native EGL import. Every rendered frame matches the FFmpeg reference. [H.264 decode and EGL notes](h264-nvdec.md) |
 | HEVC I/P | A 12-frame progressive 640×360 Main Annex B stream. The direct path follows the short-term reference picture set and shares its NV12 VRAM with native EGL. All displayed frames match FFmpeg. [HEVC decode and EGL notes](hevc-nvdec.md) |
 | VC-1 I/P | A 12-frame progressive 320×240 Advanced Profile stream with coded P and skipped pictures. The original NV12 VRAM surfaces are imported natively into EGL and every rendered frame matches FFmpeg. [VC-1 fixture and decode notes](vc1-nvdec.md) |
@@ -54,14 +56,14 @@ This is a render-time snapshot. GPU-only mappings, unfamiliar channel or packet 
 | VP9 segmentation | A 24-frame moving IVF generated with libvpx variance AQ. The suite requires map writes, saved-map reuse and temporal updates, and compares every displayed NV12 byte with libvpx. |
 | VP9 multi-tile | A 24-frame moving IVF with a 2×2 grid throughout. The suite requires multiple rows and columns on every displayed frame and compares every displayed NV12 byte with libvpx. |
 | VP9 zero-copy DMA-BUF display | With `--vp9-display`, the three moving depth fixtures use the original decode/reference VRAM objects for EGL sampling. A GLES shader renders RGB and checks full-depth YUV samples against libvpx on all 72 frames. |
-| VP9 native EGL probe | With `--vp9-native-display`, standard EGL samples the original VRAM reconstruction with the native NV12, P010 or P012 FourCC. The suite reports a pixel mismatch on the tested device. [Layout and results](vp9-nvdec.md#native-vp9-dma-buf-layout-investigation) |
+| VP9 native EGL probe | With `--vp9-native-display`, standard EGL samples the original VRAM reconstruction with the native NV12, P010 or P012 FourCC. The firmware parser also accepts zeroed or omitted uncompressed headers via `--vp9-native-zero-header` and `--vp9-native-omit-header`. Use `--vp9-native-host` for application 9. [Layout and results](vp9-nvdec.md#direct-firmware-parser-and-native-egl) |
 | DMA-BUF | Allocate synthetic block-linear VRAM for each listed format and export it through NVIDIA DRM PRIME. Query the same GPU's headless EGL device and attempt import with the per-plane pitches, offsets and modifier. PRIME results, advertised format/modifier support and actual import results are printed separately. These checks do not establish decoder writes, reference reads or rendered pixel correctness for those formats. |
 
 On a graphical desktop, run `./build/nvdec_compat --vp9-show-mismatch` to open a window for the first mismatched frame of each moving VP9 fixture. Native EGL RGB is on the left and the same frame from libvpx is on the right. The window title identifies the format and zero-based display-frame index. Close the window or press Escape to continue. The test still reports the original pixel differences and its exit status.
 
 Decode and DMA-BUF tests run only for the validated GB205 configuration with driver `615.78.08`, `CA6F` GPFIFO, `C661` USERMODE, `CFB0` decoder and NVDEC0. Other driver/GPU combinations can report inventory. The legacy inventory envelope handling follows the local direct backend and has yet to be verified on a second driver branch. Missing fixtures or an unavailable DRM node are shown as skips. The process exits nonzero for a failed test, a failed inventory operation, or no matching GPU. An EGL rejection of a pair the driver did not advertise is reported as a compatibility result.
 
-For exact MPEG-2 comparisons on a machine with a working VDPAU X display, generate hardware references and select them explicitly:
+For exact MPEG-1, MPEG-2 and MPEG-4 Part 2 comparisons on a machine with a working VDPAU X display, generate hardware references and select them explicitly. The MPEG-1 reference uses a separate client built by the script from the VDPAU and X11 development packages.
 
 ```sh
 ./samples/gencompat.sh --vdpau
@@ -72,7 +74,7 @@ For exact MPEG-2 comparisons on a machine with a working VDPAU X display, genera
 
 The separate `make compat-vc1-sample` target prepares the VC-1 fixture from FFmpeg FATE using curl and SHA-256 verification. [VC-1 sample details](vc1-nvdec.md)
 
-IVF stores compressed AV1 and VP9 packets and their timestamps. The generated `.ts`, `.h264`, `.hevc`, `.vc1` and `.ivf` streams and the `.raw`, `.nv12`, `.p010` and `.p012` pixel references are ignored by Git. Old `.setup` files are firmware descriptor captures from earlier experiments. The suite builds its own descriptors at runtime.
+IVF stores compressed AV1, VP8 and VP9 packets and their timestamps. The generated `.ts`, `.h264`, `.hevc`, `.vc1`, `.m4v` and `.ivf` streams and the `.raw`, `.nv12`, `.p010` and `.p012` pixel references are ignored by Git. Old `.setup` files are firmware descriptor captures from earlier experiments. The suite builds its own descriptors at runtime.
 
 The only files to track under `samples/compat` are `av1-key.cdf` and `av1-default-q3.cdf`, 12 KiB each. They contain packed NVDEC default entropy tables for quantizer categories 2 and 3. The encoder generates the video and dav1d generates the AV1 pixel references. NVDEC loads the packed tables to initialize hardware entropy decoding. [AV1 firmware and seed notes](av1-nvdec.md)
 

@@ -21,12 +21,12 @@ struct codec_case {
     const char *name, *sample, *software_ref, *vdpau_ref;
     unsigned depth;
     bool inter;
-    enum { COVERAGE_NONE, H264_INTER, HEVC_INTER, VC1_INTER, VP8_INTER, SEGMENTATION_REUSE, SEGMENTATION_TEMPORAL, LOOP_RESTORATION, SUPERRES, FILM_GRAIN_OVERLAP, VP9_KEYFRAME, VP9_INTER, VP9_DISPLAY_ORDER, VP9_SEGMENTATION, VP9_TILE_GRID } coverage;
+    enum { COVERAGE_NONE, MPEG1_IPB, H264_INTER, HEVC_INTER, VC1_INTER, MPEG4_INTER, MPEG4_B, VP8_INTER, SEGMENTATION_REUSE, SEGMENTATION_TEMPORAL, LOOP_RESTORATION, SUPERRES, FILM_GRAIN_OVERLAP, VP9_KEYFRAME, VP9_INTER, VP9_DISPLAY_ORDER, VP9_SEGMENTATION, VP9_TILE_GRID } coverage;
     const char *grain_free_ref;
 };
 
 static int run_codec(const nv_ioctl_card_info_t *card, unsigned branch, const char *dir,
-                     const struct codec_case *test, bool vdpau, bool vp9_display, bool native_display, bool show_mismatch)
+                     const struct codec_case *test, bool vdpau, bool vp9_display, enum vp9_native_mode native_mode, bool show_mismatch)
 {
     struct rm_device rm;
     int rc = rm_open(&rm, card, branch);
@@ -40,10 +40,19 @@ static int run_codec(const nv_ioctl_card_info_t *card, unsigned branch, const ch
     bool hevc = test->coverage == HEVC_INTER;
     bool vc1 = test->coverage == VC1_INTER;
     bool vp8 = test->coverage == VP8_INTER;
-    bool direct_display = h264 || hevc || vc1 || vp8;
+    bool mpeg4 = test->coverage == MPEG4_INTER || test->coverage == MPEG4_B;
+    bool mpeg1 = test->coverage == MPEG1_IPB;
+    bool direct_display = h264 || hevc || vc1 || vp8 || mpeg4 || mpeg1;
     bool av1 = !vp9 && !direct_display && test->depth != 0;
     bool display = vp9_display || direct_display;
-    unsigned limit = av1 || vp9 || direct_display || vdpau ? 0 : MPEG2_SOFTWARE_MAX_DELTA;
+    bool native_display = vp9_display && native_mode != VP9_NATIVE_OFF;
+    bool firmware_parser = native_display && native_mode != VP9_NATIVE_HOST;
+    enum { MPEG_SOFTWARE_MAX_RGB_DELTA = 8 };
+    unsigned limit = 0;
+    if (!vdpau && (mpeg1 || mpeg4))
+        limit = MPEG_SOFTWARE_MAX_RGB_DELTA;
+    else if (!vdpau && !av1 && !vp9 && !direct_display)
+        limit = MPEG2_SOFTWARE_MAX_DELTA;
     if (!rc) {
         rc = channel_open(&channel, &rm, NV2080_ENGINE_TYPE_NVDEC0);
         step = channel.step;
@@ -61,20 +70,24 @@ static int run_codec(const nv_ioctl_card_info_t *card, unsigned branch, const ch
             rc = hevc_test(&channel, dir, test->sample, test->software_ref, &result);
         } else if (vc1) {
             rc = vc1_test(&channel, dir, test->sample, test->software_ref, &result);
+        } else if (mpeg4) {
+            rc = mpeg4_test(&channel, dir, test->sample,
+                            vdpau ? test->vdpau_ref : test->software_ref,
+                            test->coverage == MPEG4_B, &result);
         } else if (vp8) {
             rc = vp8_test(&channel, dir, test->sample, test->software_ref, &result);
         } else if (vp9) {
             rc = vp9_test(&channel, dir, test->sample, test->software_ref,
-                          test->depth, vp9_display, native_display, show_mismatch, &result);
+                          test->depth, vp9_display, native_mode, show_mismatch, &result);
         } else {
             rc = mpeg2_test(&channel, dir, test->sample,
-                            vdpau ? test->vdpau_ref : test->software_ref, &result);
+                            vdpau ? test->vdpau_ref : test->software_ref, mpeg1, &result);
         }
         step = result.step;
     }
     bool skip = !vp9_display && rc == -ENOENT && step && (!strcmp(step, "open fixture") || !strcmp(step, "open AV1 reference") ||
                         !strcmp(step, "prepare AV1 keyframe") || !strcmp(step, "parse transport stream"));
-    if (!rc && (display ? result.different != 0 : result.max_delta > limit)) {
+    if (!rc && (display && !mpeg4 && !mpeg1 ? result.different != 0 : result.max_delta > limit)) {
         rc = -EILSEQ;
         step = "pixel comparison";
     }
@@ -105,7 +118,11 @@ static int run_codec(const nv_ioctl_card_info_t *card, unsigned branch, const ch
         rc = -EINVAL;
         step = "verify AV1 film grain overlap on every displayed frame";
     }
-    if (!rc && vp9_inter && !result.vp9_loaded_adapted) {
+    if (!rc && firmware_parser && !result.vp9_inter) {
+        rc = -EINVAL;
+        step = "verify VP9 firmware parser inter pictures";
+    }
+    if (!rc && vp9_inter && !firmware_parser && !result.vp9_loaded_adapted) {
         rc = -EINVAL;
         step = "verify VP9 inter frame reused adapted probabilities";
     }
@@ -125,11 +142,13 @@ static int run_codec(const nv_ioctl_card_info_t *card, unsigned branch, const ch
     }
     printf("  %-20s %s", test->name, skip ? "SKIP" : rc ? "FAIL" : "PASS");
     if (result.frames) {
-        printf(" ref=%s frames=%u", av1 ? "dav1d" : (vp8 || vp9) ? "libvpx" : !direct_display && vdpau ? "vdpau" : "ffmpeg", result.frames);
+        printf(" ref=%s frames=%u", av1 ? "dav1d" : (vp8 || vp9) ? "libvpx" : test->vdpau_ref && vdpau ? "vdpau" : "ffmpeg", result.frames);
         if (display)
             printf(" diff-pixels=%" PRIu64, result.different);
         else
             printf(" diff=%" PRIu64 " max-delta=%u", result.different, result.max_delta);
+        if (mpeg1 || mpeg4)
+            printf(" max-rgb-delta=%u", result.max_delta);
         if (test->coverage == SEGMENTATION_REUSE)
             printf(" segment-maps-written=%u displayed-map-reuses=%u",
                    result.segment_maps_written, result.displayed_segment_map_reuses);
@@ -146,7 +165,11 @@ static int run_codec(const nv_ioctl_card_info_t *card, unsigned branch, const ch
             printf(" grain-frames=%u grain-show-existing=%u grain-overlap=%u grain-free-diff=%" PRIu64,
                    result.displayed_grain_frames, result.displayed_grain_existing,
                    result.displayed_grain_overlap, result.clean_different);
-        if (vp9_inter)
+        if (firmware_parser) {
+            const char *header = native_mode == VP9_NATIVE_ZERO ? "zero" :
+                                 native_mode == VP9_NATIVE_OMIT ? "omit" : "full";
+            printf(" inter=%u parser=firmware header=%s", result.vp9_inter, header);
+        } else if (vp9_inter)
             printf(" inter=%u adapted=%u reused=%u show-existing=%u", result.vp9_inter,
                    result.vp9_adapted, result.vp9_loaded_adapted, result.vp9_existing);
         if (test->coverage == VP9_DISPLAY_ORDER)
@@ -193,12 +216,13 @@ static bool supported(const struct gpu_info *gpu, const char *version)
 
 static void usage(const char *app)
 {
-    printf("Usage: %s [--info-only] [--samples DIR] [--minor N] [--vdpau-reference] [--vp9-display | --vp9-native-display | --vp9-show-mismatch] [--trace-vdpau INPUT ARCHIVE.tar.gz]\n", app);
+    printf("Usage: %s [--info-only] [--samples DIR] [--minor N] [--vdpau-reference] [--vp9-display | --vp9-native-display | --vp9-native-zero-header | --vp9-native-omit-header | --vp9-native-host | --vp9-show-mismatch] [--trace-vdpau INPUT ARCHIVE.tar.gz]\n", app);
 }
 
 struct report_options {
     const char *dir;
-    bool info_only, vdpau, vp9_display, native_display, show_mismatch;
+    bool info_only, vdpau, vp9_display, show_mismatch;
+    enum vp9_native_mode native_mode;
     long minor;
 };
 
@@ -250,10 +274,13 @@ static int run_report(void *context)
                 printf("  suite SKIP (%s)\n", info_only ? "info only" : "unverified driver/GPU/classes");
             } else {
                 static const struct codec_case cases[] = {
+                    { "MPEG-1 I/P/B", "mpeg1-ipb.ts", "mpeg1-ipb.nv12", "mpeg1-ipb.vdpau.nv12", 8, true, MPEG1_IPB, NULL },
                     { "MPEG-2 I/P", "mpeg2-ip.ts", "mpeg2-ip.nv12", "mpeg2-ip.vdpau.nv12", 0, false, COVERAGE_NONE, NULL },
                     { "H.264 I/P", "h264-ip.h264", "h264-ip.nv12", NULL, 8, true, H264_INTER, NULL },
                     { "HEVC I/P", "hevc-ip.hevc", "hevc-ip.nv12", NULL, 8, true, HEVC_INTER, NULL },
                     { "VC-1 I/P", "vc1-ip.vc1", "vc1-ip.nv12", NULL, 8, true, VC1_INTER, NULL },
+                    { "MPEG-4 I/P", "mpeg4-ip.m4v", "mpeg4-ip.nv12", "mpeg4-ip.vdpau.nv12", 8, true, MPEG4_INTER, NULL },
+                    { "MPEG-4 I/P/B", "mpeg4-ipb.m4v", "mpeg4-ipb.nv12", "mpeg4-ipb.vdpau.nv12", 8, true, MPEG4_B, NULL },
                     { "VP8 key/inter", "vp8-ip.ivf", "vp8-ip.nv12", NULL, 8, true, VP8_INTER, NULL },
                     { "MPEG-2 I/P/B", "mpeg2-ipb.ts", "mpeg2-ipb.nv12", "mpeg2-ipb.vdpau.nv12", 0, false, COVERAGE_NONE, NULL },
                     { "AV1 8-bit keyframe", "av1-key.ivf", "av1-key.nv12", NULL, 8, false, COVERAGE_NONE, NULL },
@@ -277,8 +304,8 @@ static int run_report(void *context)
                 };
                 for (size_t j = 0; j < sizeof cases / sizeof *cases; ++j)
                     failures += run_codec(card, branch, dir, &cases[j], vdpau,
-                                          (options->vp9_display || options->native_display) && cases[j].coverage == VP9_INTER,
-                                          options->native_display, options->show_mismatch);
+                                          (options->vp9_display || options->native_mode) && cases[j].coverage == VP9_INTER,
+                                          options->native_mode, options->show_mismatch);
                 for (unsigned depth = 8; depth <= 10; depth += 2) {
                     int plan_rc = av1_check_plan(dir, depth);
                     if (plan_rc)
@@ -307,9 +334,15 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--vp9-display"))
             options.vp9_display = true;
         else if (!strcmp(argv[i], "--vp9-native-display"))
-            options.native_display = true;
+            options.native_mode = VP9_NATIVE_FULL;
+        else if (!strcmp(argv[i], "--vp9-native-zero-header"))
+            options.native_mode = VP9_NATIVE_ZERO;
+        else if (!strcmp(argv[i], "--vp9-native-omit-header"))
+            options.native_mode = VP9_NATIVE_OMIT;
+        else if (!strcmp(argv[i], "--vp9-native-host"))
+            options.native_mode = VP9_NATIVE_HOST;
         else if (!strcmp(argv[i], "--vp9-show-mismatch")) {
-            options.native_display = true;
+            options.native_mode = VP9_NATIVE_FULL;
             options.show_mismatch = true;
         } else if (!strcmp(argv[i], "--samples") && i + 1 < argc)
             options.dir = argv[++i];

@@ -7,7 +7,30 @@ make nvdec_compat compat-samples
 ./build/nvdec_compat
 ```
 
-## Build the picture inputs
+## Direct firmware parser and native EGL
+
+The moving 640×360 fixtures share the same VRAM allocations for NVDEC output, reference reads and native EGL sampling. On RTX 5070, driver 615.78.08, class CFB0, the following commands each compared 24 displays per depth against the EGL-rendered libvpx reference. Each row had zero differing RGB pixels. The three firmware runs tested 216 displays. The host-parser control added 72.
+
+| Command | Input to NVDEC | NV12 | P010 | P012 |
+| --- | --- | ---: | ---: | ---: |
+| `./build/nvdec_compat --vp9-native-display` | Complete coded frame | 24/24 | 24/24 | 24/24 |
+| `./build/nvdec_compat --vp9-native-zero-header` | Uncompressed header overwritten with zeros, original lengths retained | 24/24 | 24/24 | 24/24 |
+| `./build/nvdec_compat --vp9-native-omit-header` | Start at compressed header, uncompressed length set to zero | 24/24 | 24/24 | 24/24 |
+| `./build/nvdec_compat --vp9-native-host` | Application 9, host probabilities and tile payload | 24/24 | 24/24 | 24/24 |
+
+The firmware accepts the compressed header and tiles alone on these streams. GStreamer still parses the original uncompressed header before the experiment to build picture parameters, reference bindings and display order. A VA-API implementation must supply equivalent state. The experiment establishes which bytes NVDEC needs once that state is available. RGB comparison measures native presentation. The default suite independently verifies full-depth samples with application 9.
+
+### Parser state and methods
+
+Select `VP9_WITH_PARSER` (application `0x11`) and control `0x2051`. The parser setup at method `0x5e0` starts with little-endian 32-bit compressed and uncompressed byte counts, two zero words and the observed value `0x40`. Round the submitted length up to 256 bytes and zero the tail. Set the first picture's resolution-change flag, use filter offsets `0x48` and `0x4e` and write `0x41` at setup byte `0x108`. The firmware writes the header skip count during execution. Leave it zero on input.
+
+Keep one parser state allocation across submissions. Relative to the base passed in method `0x5e8`, the four saved contexts occupy slots spaced by `0xf00`. Initialize the default table at `+0x3c00` once with `vp9_reset_probabilities`. Bind the working table at `+0x4b00` to `0x5c0`, counters at `+0x5a00` to `0x5c4` and previous parser state at `+0x8e00` to `0x5e4`. An independent working table stayed empty and the first inter picture returned status 13. The firmware path skips CPU compressed-header decoding and backward adaptation. The comparison harness still waits for each fence.
+
+### Native surface layout
+
+The decisive field on this GPU is `nvdec_vp9_pic_s.reserved5` at byte `0xeb`. Use 9 for NV12 and 2 for P010/P012. The public header labels it as padding. The bit meanings and portability to other devices remain unknown. Both applications use KBL, `gob_height=0`, and modifier `0x0300000000606011`. The direct tests retained byte pitches 640/1280 and UV offsets `0x3c000`/`0x78000`. No output copy or custom shader addressing is required. [Direct implementation](../src/decode/vp9.c) · [NVIDIA descriptor](../open-gpu-doc/classes/video/nvdec_drv.h#L579) · [Vulkan trace](vp9-vulkan.md)
+
+## Build the picture inputs for application 9
 
 1. Read the VP90 IVF packet and parse the uncompressed header with GStreamer. This path accepts 8-bit Profile 0 and 10/12-bit Profile 2 4:2:0 keyframes and inter pictures at 640×360. The 2×2 grid is verified at 8 bits.
 2. Start from the selected saved frame context, or reset to the default probabilities on a keyframe. Decode the boolean-coded compressed header and apply forward probability updates to a working copy. Pack the result into `nvdec_vp9EntropyProbs_t`. The NVIDIA layout splits off the ninth intra-mode probability and pads coefficient records to four bytes. [VP9 bitstream specification](https://storage.googleapis.com/downloads.webmproject.org/docs/vp9/vp9-bitstream-specification-v0.7-20170222-draft.pdf) · [Probability packing](../src/decode/vp9_probs.c)
@@ -78,9 +101,11 @@ The verified renderer wraps the existing RM allocation as a pitched byte view an
 | VP9 10-bit P010 | R8, linear | 24 | 0 |
 | VP9 12-bit P012 | R8, linear | 24 | 0 |
 
-Verified on the RTX 5070 with driver 615.78.08. This is a shader-based display path. Direct scanout and native YUV sampling with a matching block-linear modifier still need verification.
+Verified on the RTX 5070 with driver 615.78.08. This is a shader-based display path. Direct scanout remains untested.
 
 ## Native VP9 DMA-BUF layout investigation
+
+The [NVIDIA Vulkan Video trace](vp9-vulkan.md) verified direct DMA-BUF sampling of 72 VP9 pictures through native EGL using NVDEC application `0x11`. The historical mismatch results below used `reserved5=0`. The [current direct implementation](#direct-firmware-parser-and-native-egl) selects the native layout on both paths.
 
 ```sh
 make nvdec_compat compat-samples
@@ -130,7 +155,7 @@ The mismatch is therefore present before chroma lookup or YUV-to-RGB conversion.
 | NVKMS wrapping | Changing the wrapper between pitch and block-linear, or changing `genericMemory`, did not repair the mismatch for the same advertised EGL modifier. |
 | Direct RM DMA-BUF FD | EGL rejected the VRAM FD from `NV_ESC_EXPORT_TO_DMABUF_FD` with `EGL_BAD_ALLOC` in this test. The NVKMS/PRIME FD imported successfully. |
 
-On the RTX 5070 with driver 615.78.08, the direct probe with KBL and two GOBs per block completed 24 displayed frames at each depth. Native EGL RGB differed in 1,495,326 NV12 pixels, 597,106 P010 pixels and 634,002 P012 pixels across their respective sequences. There is no verified native modifier for publishing these original VP9 allocations to a VA-API client. The R8 byte view remains a diagnostic for checking the reconstruction at full sample precision.
+On the RTX 5070 with driver 615.78.08, the direct probe with KBL and two GOBs per block completed 24 displayed frames at each depth. Native EGL RGB differed in 1,495,326 NV12 pixels, 597,106 P010 pixels and 634,002 P012 pixels across their respective sequences. These counts apply to the original four-row layout. The R8 byte view remains a diagnostic for checking the reconstruction at full sample precision.
 
 ### Separate NV12 EGL plane imports
 
@@ -205,7 +230,32 @@ The HEVC trace uses `reserved6` at descriptor byte `0x71` to select a layout tha
 | `reserved1[2]` OR `0x10` or `0x20` | Initial sweeps completed with zero RGB differences on the final 23 of 24 pictures at each depth, including the second keyframe. The first picture mismatched. Repeat experiments sometimes rejected the first P picture with firmware error status 11. |
 | `reserved1[2]` with the candidate bits set only on the first picture | The entire sequence retained the original native EGL mismatch counts. |
 
-The first NV12 allocation dumped through the R8 view was byte-for-byte identical with `0x10` added and with the unmodified byte. Its visible samples matched the libvpx frame under the original four-row map. Changing first-picture flags, reference bindings, the descriptor extension byte or import timing did not produce a verified native result from the first frame. The candidate bits are evidence of a format-sensitive firmware path, with no verified zero-copy configuration for the whole stream. The production descriptor continues to use the captured values.
+The first NV12 allocation dumped through the R8 view was byte-for-byte identical with `0x10` added and with the unmodified byte. Its visible samples matched the libvpx frame under the original four-row map. Changing first-picture flags, reference bindings, the descriptor extension byte or import timing did not produce a verified native result from the first frame. The isolated replay below tests whether the candidate bits change the first reconstruction or its use as a reference.
+
+#### CUVID writer and isolated key/inter replay
+
+On the RTX 5070 with driver 615.78.08, `SET_DRV_PIC_SETUP_OFFSET` identified four CPU-mapped setup buffers that CUVID used in rotation. A hardware watchpoint on byte `0x43` of a reused buffer stopped at the descriptor copy. A second watchpoint on the source stack byte, at `rsp+0x83` with the descriptor starting at `rsp+0x40`, stopped at the actual write. These addresses are relative to the loaded `libnvcuvid.so.1` image with build ID `ea22942ca28b3ea932853e46b59c35aadececcf2`.
+
+| Library offset | Observed operation |
+| --- | --- |
+| `0x3fa45` | Calls the format helper at `0x3bb30` with a constant first argument of `1` and the picture bit depth as the second argument |
+| `0x3fa64` | Writes the returned byte at descriptor offset `0x43` |
+| `0x3fd13` | Copies the stack descriptor into the GPU-visible mapping |
+
+The helper selects a code from a format table. Its first argument is consistent with NVIDIA's chroma-format enum, where `1` denotes 4:2:0. The helper also has distinct rows for inputs `2` and `3`. This VP9 caller uses `1` for every tested depth and the trace observed `0x00`, `0x03`, and `0x06` on both key and inter pictures. The helper returns these complete codes for 4:2:0, with no `0x10` or `0x20` flag added by the writer on this path. The other helper rows were identified in the disassembly. VP9 support for those rows was outside the replay. [NVIDIA chroma-format enum](https://github.com/NVIDIA/video-sdk-samples/blob/master/Samples/NvCodec/NvDecoder/cuviddec.h)
+
+The replay used the first two packets of each moving 8-, 10-, and 12-bit fixture, a fresh RM/NVDEC session per case, and the same exportable VRAM allocations as the native EGL probe. A diagnostic CPU mapping captured each allocation after the decode fence and before EGL sampling. The controls decoded 920 macroblocks per frame and matched both libvpx frames exactly under the four-row GOB map. Each row below was run three times at every depth. Masks were ORed with the baseline format code.
+
+| Mask on keyframe | Mask on first inter frame | Raw keyframe | First inter frame |
+| --- | --- | --- | --- |
+| 0 | 0 | Baseline | Matches libvpx under the four-row map |
+| `0x10`, `0x20`, or `0x30` | 0 | Identical to baseline | Byte-identical to baseline inter frame |
+| 0 | `0x10`, `0x20`, or `0x30` | Identical to baseline | Firmware status 11, zero decoded macroblocks. Destination is a byte-for-byte copy of the keyframe |
+| `0x10`, `0x20`, or `0x30` | Same as keyframe | Identical to baseline | Same status and copied destination |
+
+Native EGL retained its baseline mismatch for successful submissions. A separate diagnostic import of the rejected inter outputs also showed mismatches at all three depths. The byte-for-byte copies are consistent with error concealment. These isolated runs establish that the masks leave the keyframe layout intact and that inter submissions with the masks fail before producing a valid inter reconstruction. The internal reason for status 11 remains unknown.
+
+The [firmware inspection](nvdec-firmware.md) traces VP9 layout register programming on Tegra194 and records the open question for the GB205 CFB0 descriptor consumer.
 
 ## CUVID mapped output
 

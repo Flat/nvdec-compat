@@ -88,20 +88,18 @@ int channel_open(struct channel *c, const struct rm_device *rm, NvU32 engine)
     uint64_t ring_va;
     /* ---- 2. VA space and usermode (doorbell) ---- */
     NV_MEMORY_VIRTUAL_ALLOCATION_PARAMS va_space = {0};
-    CHECK(rm_alloc(rm->ctl, hClient, hDev, &hVA, NV01_MEMORY_VIRTUAL, &va_space, 0),
-          "alloc NV01_MEMORY_VIRTUAL");
+    CHECK(rm_alloc(rm->ctl, hClient, hDev, &hVA, NV01_MEMORY_VIRTUAL, &va_space, 0), "alloc NV01_MEMORY_VIRTUAL");
+
     NV_HOPPER_USERMODE_A_PARAMS usermode = { .bBar1Mapping = NV_TRUE };
     h = H_USERMODE;
     CHECK(rm_alloc(rm->ctl, hClient, hSub, &h, HOPPER_USERMODE_A, &usermode, 0), "alloc usermode");
-    CHECK(rm_map_cpu(rm->ctl, minor, hClient, hSub, H_USERMODE, NVC361_NV_USERMODE__SIZE,
-                       &c->usermode), "map usermode");
+    CHECK(rm_map_cpu(rm->ctl, minor, hClient, hSub, H_USERMODE, NVC361_NV_USERMODE__SIZE, &c->usermode), "map usermode");
 
     /* ---- 3. error notifier: sysmem + VA map + ctx-dma ---- */
     CHECK(rm_sysmem_alloc(rm->gpu_fd, hClient, hDev, H_ERRMEM, ERROR_NOTIFIER_BYTES,
                            SYS_NONCONTIGUOUS | DRF_DEF(OS02, _FLAGS, _COHERENCY, _WRITE_BACK),
                            &c->errnote), "alloc error notifier");
-    CHECK(rm_map_memory_dma(rm->ctl, hClient, hDev, hVA, H_ERRMEM, 0, ERROR_NOTIFIER_BYTES,
-                             DMA_COHERENT, &c->err_va), "map error notifier");
+    CHECK(rm_map_memory_dma(rm->ctl, hClient, hDev, hVA, H_ERRMEM, 0, ERROR_NOTIFIER_BYTES, DMA_COHERENT, &c->err_va), "map error notifier");
     NV_CONTEXT_DMA_ALLOCATION_PARAMS error_dma = {
         .flags = DRF_DEF(OS03, _FLAGS, _TYPE, _NOTIFIER) |
                  DRF_DEF(OS03, _FLAGS, _HASH_TABLE, _DISABLE),
@@ -109,8 +107,7 @@ int channel_open(struct channel *c, const struct rm_device *rm, NvU32 engine)
         .limit = ERROR_NOTIFIER_BYTES - 1,
     };
     h = H_ERRCTX;
-    CHECK(rm_alloc(rm->ctl, hClient, hDev, &h, NV01_CONTEXT_DMA_FROM_MEMORY, &error_dma, 0),
-          "alloc ctx-dma");
+    CHECK(rm_alloc(rm->ctl, hClient, hDev, &h, NV01_CONTEXT_DMA_FROM_MEMORY, &error_dma, 0), "alloc ctx-dma");
 
     /* ---- 4. push buffer: NV50 virtual range + 64 KiB sysmem mapped into it ---- */
     NV_MEMORY_ALLOCATION_PARAMS pb_virtual = {
@@ -156,19 +153,19 @@ int channel_open(struct channel *c, const struct rm_device *rm, NvU32 engine)
         .engineType = engine,
     };
     h = H_CHAN;
-    CHECK(rm_alloc(rm->ctl, hClient, hDev, &h, BLACKWELL_CHANNEL_GPFIFO_B, &channel, 0),
-          "alloc channel");
+    CHECK(rm_alloc(rm->ctl, hClient, hDev, &h, BLACKWELL_CHANNEL_GPFIFO_B, &channel, 0), "alloc channel");
+
     NVA06F_CTRL_BIND_PARAMS bind = { .engineType = engine };
     CHECK(rm_control(rm->ctl, hClient, H_CHAN, NVA06F_CTRL_CMD_BIND, &bind, sizeof bind), "channel bind");
+
     NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS schedule = { .bEnable = NV_TRUE };
-    CHECK(rm_control(rm->ctl, hClient, H_CHAN, NVA06F_CTRL_CMD_GPFIFO_SCHEDULE,
-                       &schedule, sizeof schedule), "channel schedule");
+    CHECK(rm_control(rm->ctl, hClient, H_CHAN, NVA06F_CTRL_CMD_GPFIFO_SCHEDULE, &schedule, sizeof schedule), "channel schedule");
+
     NVC36F_CTRL_GPFIFO_SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX_PARAMS notify = { .index = WORK_SUBMIT_NOTIF_INDEX };
-    CHECK(rm_control(rm->ctl, hClient, H_CHAN, NVC36F_CTRL_CMD_GPFIFO_SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX,
-                       &notify, sizeof notify), "set token notif index");
+    CHECK(rm_control(rm->ctl, hClient, H_CHAN, NVC36F_CTRL_CMD_GPFIFO_SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX, &notify, sizeof notify), "set token notif index");
+
     NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN_PARAMS token = {0};
-    CHECK(rm_control(rm->ctl, hClient, H_CHAN, NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN,
-                       &token, sizeof token), "get work-submit token");
+    CHECK(rm_control(rm->ctl, hClient, H_CHAN, NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN, &token, sizeof token), "get work-submit token");
     c->token = token.workSubmitToken;
 
     /* ---- 7. NVDEC object on the channel ---- */
@@ -177,32 +174,25 @@ int channel_open(struct channel *c, const struct rm_device *rm, NvU32 engine)
         .engineInstance = NV2080_ENGINE_TYPE_NVDEC_IDX(engine),
     };
     h = H_NVDEC;
-    CHECK(rm_alloc(rm->ctl, hClient, H_CHAN, &h, NVCFB0_VIDEO_DECODER, &decoder, 0),
-          "alloc NVDEC object");
+    CHECK(rm_alloc(rm->ctl, hClient, H_CHAN, &h, NVCFB0_VIDEO_DECODER, &decoder, 0), "alloc NVDEC object");
     NV906F_CTRL_GET_CLASS_ENGINEID_PARAMS engine_id = { .hObject = H_NVDEC };
-    CHECK(rm_control(rm->ctl, hClient, H_CHAN, NV906F_CTRL_GET_CLASS_ENGINEID,
-                       &engine_id, sizeof engine_id), "get class engine id");
+    CHECK(rm_control(rm->ctl, hClient, H_CHAN, NV906F_CTRL_GET_CLASS_ENGINEID, &engine_id, sizeof engine_id), "get class engine id");
 
     /* ---- 8. fence memory ---- */
-    CHECK(rm_sysmem_alloc(rm->gpu_fd, hClient, hDev, H_FENCEMEM, FENCE_BYTES, SYS_CACHED, &c->fence),
-          "alloc fence memory");
-    CHECK(rm_map_memory_dma(rm->ctl, hClient, hSub, hVA, H_FENCEMEM, 0, FENCE_BYTES,
-                             DMA_4KB | DMA_COHERENT, &c->fence_va), "map fence memory");
+    CHECK(rm_sysmem_alloc(rm->gpu_fd, hClient, hDev, H_FENCEMEM, FENCE_BYTES, SYS_CACHED, &c->fence), "alloc fence memory");
+    CHECK(rm_map_memory_dma(rm->ctl, hClient, hSub, hVA, H_FENCEMEM, 0, FENCE_BYTES, DMA_4KB | DMA_COHERENT, &c->fence_va), "map fence memory");
     memset(c->fence.ptr, 0, FENCE_BYTES);
 
     const uint32_t host[] = {
-        PB_INC(SUBCH_HOST, NVCA6F_SEM_ADDR_LO, 5),
-        (uint32_t)c->fence_va, c->fence_va >> 32, 1, 0,
-        DRF_DEF(CA6F, _SEM_EXECUTE, _OPERATION, _RELEASE),
+        PB_INC(SUBCH_HOST, NVCA6F_SEM_ADDR_LO, 5), (uint32_t)c->fence_va, c->fence_va >> 32, 1, 0, DRF_DEF(CA6F, _SEM_EXECUTE, _OPERATION, _RELEASE),
     };
     CHECK(channel_submit(c, host, sizeof host / sizeof *host), "submit host semaphore");
     CHECK(channel_wait(c, 0, 1), "host semaphore");
     uint64_t fence = c->fence_va + 8;
     const uint32_t decoder_bind[] = {
-        PB_INC(SUBCH_NVDEC, NVCA6F_SET_OBJECT, 1), engine_id.classEngineID,
+        PB_INC(SUBCH_NVDEC, NVCA6F_SET_OBJECT, 1),  engine_id.classEngineID,
         PB_INC(SUBCH_NVDEC, NVC9B0_SEMAPHORE_A, 3), fence >> 32, (uint32_t)fence, 2,
-        PB_INC(SUBCH_NVDEC, NVC9B0_SEMAPHORE_D, 1),
-        DRF_DEF(C9B0, _SEMAPHORE_D, _OPERATION, _RELEASE),
+        PB_INC(SUBCH_NVDEC, NVC9B0_SEMAPHORE_D, 1), DRF_DEF(C9B0, _SEMAPHORE_D, _OPERATION, _RELEASE),
     };
     CHECK(channel_submit(c, decoder_bind, sizeof decoder_bind / sizeof *decoder_bind), "submit NVDEC semaphore");
     CHECK(channel_wait(c, 8, 2), "NVDEC semaphore");
@@ -222,8 +212,7 @@ int channel_invalidate(const struct channel *c)
     NV0080_CTRL_DMA_INVALIDATE_TLB_PARAMS args = {
         .flags = DRF_DEF(0080, _CTRL_DMA_INVALIDATE_TLB, _ALL, _TRUE),
     };
-    return rm_control(c->rm->ctl, c->rm->client, c->rm->device,
-                      NV0080_CTRL_CMD_DMA_INVALIDATE_TLB, &args, sizeof args);
+    return rm_control(c->rm->ctl, c->rm->client, c->rm->device, NV0080_CTRL_CMD_DMA_INVALIDATE_TLB, &args, sizeof args);
 }
 
 int channel_map(const struct channel *c, NvHandle handle, size_t bytes, NvU32 flags, uint64_t *va)

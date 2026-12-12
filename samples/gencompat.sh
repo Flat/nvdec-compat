@@ -13,23 +13,54 @@ for option in "$@"; do
     esac
 done
 
-mpeg2() {
+mpeg12() {
     name=$1
     bframes=$2
+    codec=$3
     "$ffmpeg" -v error -nostdin -y -f lavfi -i 'testsrc2=size=640x360:rate=30' \
-        -frames:v 36 -an -c:v mpeg2video -pix_fmt yuv420p -g 12 -bf "$bframes" \
+        -frames:v 36 -an -c:v "$codec" -pix_fmt yuv420p -g 12 -bf "$bframes" \
         -q:v 4 -f mpegts "$dir/$name.ts"
-    "$ffmpeg" -v error -nostdin -y -c:v mpeg2video -i "$dir/$name.ts" \
+    "$ffmpeg" -v error -nostdin -y -c:v "$codec" -i "$dir/$name.ts" \
         -map 0:v:0 -an -fps_mode passthrough -pix_fmt nv12 -f rawvideo "$dir/$name.nv12"
     if "$vdpau"; then
-        "$ffmpeg" -v error -nostdin -y -hwaccel vdpau -hwaccel_output_format vdpau \
-            -i "$dir/$name.ts" -map 0:v:0 -an -vf hwdownload,format=nv12 \
-            -fps_mode passthrough -f rawvideo "$dir/$name.vdpau.nv12"
+        if [ "$codec" = mpeg1video ]; then
+            (
+                cd "$dir/../.."
+                make mpeg1_vdpau_ref
+                "${BUILD_DIR:-build}/mpeg1_vdpau_ref" "$dir/$name.ts" "$dir/$name.vdpau.nv12"
+            )
+        else
+            "$ffmpeg" -v error -nostdin -y -hwaccel vdpau -hwaccel_output_format vdpau \
+                -i "$dir/$name.ts" -map 0:v:0 -an -vf hwdownload,format=nv12 \
+                -fps_mode passthrough -f rawvideo "$dir/$name.vdpau.nv12"
+        fi
     fi
 }
 
-mpeg2 mpeg2-ip 0
-mpeg2 mpeg2-ipb 2
+mpeg12 mpeg1-ipb 2 mpeg1video
+mpeg12 mpeg2-ip 0 mpeg2video
+mpeg12 mpeg2-ipb 2 mpeg2video
+
+mpeg4() {
+    name=$1
+    profile=$2
+    frames=$3
+    bframes=$4
+    quantizer=$5
+    "$ffmpeg" -v error -nostdin -y -f lavfi -i 'testsrc2=size=640x360:rate=30' \
+        -frames:v "$frames" -an -c:v mpeg4 -profile:v "$profile" -pix_fmt yuv420p \
+        -g 12 -bf "$bframes" -q:v "$quantizer" -ps 0 -f m4v "$dir/$name.m4v"
+    "$ffmpeg" -v error -nostdin -y -c:v mpeg4 -idct xvid -i "$dir/$name.m4v" \
+        -pix_fmt nv12 -fps_mode passthrough -f rawvideo "$dir/$name.nv12"
+    if "$vdpau"; then
+        "$ffmpeg" -v error -nostdin -y -hwaccel vdpau -hwaccel_output_format vdpau \
+            -i "$dir/$name.m4v" -vf hwdownload,format=nv12 -fps_mode passthrough \
+            -f rawvideo "$dir/$name.vdpau.nv12"
+    fi
+}
+
+mpeg4 mpeg4-ip 0 12 0 4
+mpeg4 mpeg4-ipb 15 16 2 3
 
 # Progressive Baseline, one slice per picture and a single past reference.
 "$ffmpeg" -v error -nostdin -y -f lavfi -i 'testsrc2=size=640x360:rate=30' \

@@ -1,6 +1,7 @@
 #ifndef MPEG2_TS_H
 #define MPEG2_TS_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -14,6 +15,7 @@ struct mpeg2_reader {
     size_t cursor;
     nvdec_mpeg2_pic_s sequence;
     int progressive_420;
+    bool mpeg1;
 };
 
 struct mpeg2_picture {

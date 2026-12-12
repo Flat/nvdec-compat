@@ -48,6 +48,7 @@
 /samples/compat/*.h264
 /samples/compat/*.hevc
 /samples/compat/*.vc1
+/samples/compat/*.m4v
 /samples/compat/*.raw
 /samples/compat/*.p010
 /samples/compat/*.p012

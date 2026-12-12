@@ -10,9 +10,9 @@ The verification baseline is GeForce RTX 5070 (GB205), Linux driver 615.78.08, d
 
 | Codec | NVDEC / NVDECODE published scope | NVIDIA VDPAU 615.78.08 profile scope | Direct status |
 | --- | --- | --- | --- |
-| MPEG-1 Video | 8-bit 4:2:0 MPEG-1 | MPEG-1 from feature set C | Missing |
+| MPEG-1 Video | 8-bit 4:2:0 MPEG-1 | MPEG-1 from feature set C | Partial. Progressive I/P/B and native NV12 EGL import verified |
 | MPEG-2 Video | Simple and Main, 8-bit 4:2:0 | Simple and Main from C | Partial. Progressive Main-style I/P and I/P/B fixtures |
-| MPEG-4 Part 2 | Simple and Advanced Simple, 8-bit 4:2:0 | Simple, Advanced Simple and DivX 4/5 QMobile, Mobile, Home Theater and HD 1080p from C | Missing |
+| MPEG-4 Part 2 | Simple and Advanced Simple, 8-bit 4:2:0 | Simple, Advanced Simple and DivX 4/5 QMobile, Mobile, Home Theater and HD 1080p from C | Partial. Progressive Simple I/P and Advanced Simple I/P/B with native NV12 EGL import |
 | VC-1 | Simple, Main and Advanced, 8-bit 4:2:0. Include WMV3 and Advanced Profile framing in the test plan | Simple, Main and Advanced from C | Partial. Progressive Advanced Profile I/P and native NV12 EGL import verified |
 | H.264 / AVC | Baseline, Main and High at 8-bit 4:2:0. Blackwell adds High 10 and High 4:2:2, with MBAFF excluded for those added profiles | Main, High, Constrained Baseline, Progressive High and Constrained High from C. Baseline and Extended have partial acceleration and documented syntax exclusions | Partial. Progressive Constrained Baseline I/P and native NV12 EGL import verified |
 | H.265 / HEVC | Main/Main 10/Main 12 at 4:2:0, 4:4:4 at 8/10/12 on supporting GPUs, and 4:2:2 on Blackwell. SDK profile table names Main 4:2:2 10/12 and excludes YUV400. Probe 8-bit 4:2:2 separately | Main/Main 10 from F, Main 12 from G, Main 4:4:4, Main 4:4:4 10 and Main 4:4:4 12 from J | Partial. Progressive Main I/P and native NV12 EGL import verified |
@@ -20,7 +20,7 @@ The verification baseline is GeForce RTX 5070 (GB205), Linux driver 615.78.08, d
 | VP9 | Profile 0 at 8-bit and Profile 2 at 10/12-bit 4:2:0 on supporting GPUs. Profiles 1/3 need separate evidence | Profile 0 from F, Profile 2 from H with product exceptions | Partial. Profile 0 keyframe and inter decode, probability adaptation and hidden-picture redisplay verified. 10-bit and 12-bit Profile 2 keyframes and inter frames verified |
 | AV1 | Main/Profile 0 at 8/10-bit 4:2:0 on supported GPUs. Monochrome decode/output needs separate evidence. High, Professional and 12-bit are outside the published desktop scope | Main from K | Partial. 8-bit NV12 and 10-bit P010 |
 | JPEG/MJPEG | SDK lists hybrid CPU/CUDA JPEG. Native MJPEG hardware acceleration is also listed for selected configurations in NVIDIA's FFmpeg integration notes. Probe its engine and product scope separately | No profile listed | Missing |
-| Older DivX 3 / MS MPEG-4 | The public C9B0 header aliases the DivX 3 and MPEG-4 selector. Desktop capability and firmware input requirements are unknown | No DivX 3 profile listed in this driver's appendix | Missing |
+| Legacy DivX 3 / MSMPEG4v3 | The public C9B0 header aliases the DivX 3 and MPEG-4 selector. Desktop capability and firmware input requirements are unknown | No DivX 3 profile listed in this driver's appendix | Direct probe on CFB0 failed. The first reconstruction was constant gray and all 12 native EGL displays differed from FFmpeg. [Fixture and probe results](divx3-nvdec.md) |
 
 The VDPAU column records advertised profile enums. The driver's appendix also contains a generic 8-bit 4:2:0 decoder statement that conflicts with its later high-depth and 4:4:4 profile entries. Verify profile capabilities, surface formats and full-depth readback on the installed driver before using it as a reference. A surface type supported by the display API alone does not establish decoder support. [NVIDIA VDPAU appendix](https://download.nvidia.com/XFree86/Linux-x86_64/615.78.08/README/vdpausupport.html)
 
@@ -32,10 +32,10 @@ The in-tree [C9B0 method definitions](../open-gpu-doc/classes/video/clc9b0.h) an
 
 | Feature to cover | Current direct coverage |
 | --- | --- |
-| MPEG-1 sequence/picture syntax, MPEG-1 motion-vector precision, full-pel flags and MPEG-1 inverse quantization | Missing. Test MPEG-1 I/P/B separately even if the firmware descriptor is shared |
+| MPEG-1 sequence/picture syntax, MPEG-1 motion-vector precision, full-pel flags and MPEG-1 inverse quantization | Verified progressive I/P/B with the MPEG-1 firmware selector and native NV12 EGL import. The parser forwards full-pel flags. A fixture with those flags set remains open |
 | MPEG-2 Simple and Main at profile/level boundaries | Partial. Main-style progressive pictures at one size. Add explicit Simple and level-boundary fixtures |
 | I/P pictures and past reference retention | Verified by `mpeg2-ip.ts`, 36 frames |
-| B pictures, both prediction directions, closed GOP reordering and final drain | Verified by `mpeg2-ipb.ts`, 36 frames. Add open GOP, broken link and leading B-picture cases |
+| B pictures, both prediction directions, reference reordering and final drain | Verified by `mpeg1-ipb.ts` and `mpeg2-ipb.ts`, 36 frames each. Targeted broken-link and leading B-picture cases remain open |
 | Sequence and picture extensions, picture dimensions, slice boundaries and default matrices | Implemented for the tested progressive path. Add slice placement and malformed/truncated slice fixtures |
 | Custom intra and non-intra matrices, picture-level matrix updates | Implemented for shared luma/chroma matrices. Dedicated fixture missing. Distinct chroma matrices are rejected |
 | Motion-vector `f_code`, alternate scan, intra VLC, nonlinear quantizer scale, intra DC precision, frame/field DCT and dual-prime motion | Firmware controls. Verify each applicable variant explicitly, including field tools with interlaced streams |
@@ -43,6 +43,8 @@ The in-tree [C9B0 method definitions](../open-gpu-doc/classes/video/clc9b0.h) an
 | MPEG-2 4:2:2 and profiles beyond Simple/Main | Unknown for target hardware and outside published scope above |
 
 Both MPEG-2 fixtures match VDPAU byte for byte when using `--vdpau-reference`. The default software comparison allows a maximum delta of six. Progressive VRAM decode/reference reuse and direct EGL DMA-BUF sampling were verified separately. [MPEG-2 implementation and layout experiments](mpeg2-nvdec.md) · [TS reader](../src/decode/mpeg2_ts.c)
+
+All 36 MPEG-1 frames match the EGL rendering of the VDPAU reference in display order. The direct suite imports its reconstruction surfaces as native NV12. [MPEG-1 implementation and verification](mpeg1-nvdec.md)
 
 ## AV1
 
@@ -71,12 +73,12 @@ Every verified AV1 fixture uses exact comparisons against dav1d. The moving, seg
 
 ## MPEG-4 Part 2
 
-Direct implementation and tests are missing for every row.
+The direct suite uses two moving 640×360 elementary streams and imports the original NV12 VRAM into EGL. All displayed frames are compared in presentation order. [MPEG-4 Part 2 implementation and verification](mpeg4-nvdec.md)
 
 | Feature to cover | Support and fixture notes |
 | --- | --- |
-| Simple and Advanced Simple profiles, I/P VOPs and reference refresh | Published. Cover VOL/VOP headers, timing increments, short-header mode as a separate probe, resynchronization and sequence changes |
-| B-VOPs, direct mode and reordering | Advanced Simple. Cover both references, colocated vectors, temporal distances, packed DivX bitstreams and uncoded VOPs |
+| Simple and Advanced Simple profiles, I/P VOPs and reference refresh | Progressive Simple and Advanced Simple I/P verified. Short-header mode, targeted resynchronization and sequence changes remain open |
+| B-VOPs, direct mode and reordering | Advanced Simple B-VOPs, both references, the colocated buffer, temporal distances and display reordering verified. Packed DivX bitstreams, uncoded VOPs and targeted direct-mode coverage remain open |
 | Half-pel and quarter-pel motion, four-vector blocks, chroma rounding | Exercise each path with moving content and distinct chroma |
 | Interlace, field prediction/DCT and field order | Separate fixtures from progressive ASP. Verify presentation independently |
 | H.263 versus MPEG quantization, default/custom matrices and alternate scans | Exercise both quantizer families, matrix loading and coefficient scans |
@@ -155,7 +157,7 @@ The 640×360 Profile 0 keyframe and all 24 displays of each moving fixture compa
 
 | Feature to cover | Fixture notes |
 | --- | --- |
-| Profile 0 and Profile 2 | 8-bit Profile 0 and 10/12-bit Profile 2 4:2:0 keyframes, inter pictures and reference reads verified. All 24 P010 and 24 P012 displays from the single-tile Profile 2 fixtures match libvpx exactly. 8/10/12-bit zero-copy DMA-BUF GLES rendering verified through an R8 linear byte view. Native EGL imports at all three depths sample the wrong intra-GOB locations with the tested NVIDIA modifier. Native sampling and scanout from the original tiled allocation remain open |
+| Profile 0 and Profile 2 | 8-bit Profile 0 and 10/12-bit Profile 2 4:2:0 keyframes, inter pictures and reference reads verified. All 24 P010 and 24 P012 displays from the single-tile Profile 2 fixtures match libvpx exactly. 8/10/12-bit zero-copy DMA-BUF GLES rendering verified through an R8 linear byte view. [Direct native EGL](vp9-nvdec.md#direct-firmware-parser-and-native-egl) matched 72/72 displays each for application 9 and application 0x11 with intact, zeroed and omitted uncompressed headers. Scanout remains open |
 | Key, intra-only and inter frames, hidden pictures and show-existing | Verified key/inter, LAST/GOLDEN/ALTREF bindings, refresh state and display order. The display-order fixture decodes eight hidden pictures and displays each through a `show_existing_frame` event. Add targeted coverage for each slot and intra-only frames |
 | Reference resizing and frame/render dimensions | Cover mixed reference sizes, dynamic resolution changes and surface reuse. Include frame-parallel restrictions where relevant |
 | Frame entropy contexts, probability updates and resets | Default tables, compressed-header updates and backward adaptation of context 0 verified. The moving fixture reuses adapted contexts on 22 inter frames. Add coverage for other context indices, error resilience and frame-parallel refresh |
@@ -175,7 +177,7 @@ The project has no direct JPEG/MJPEG implementation or test. Establish which eng
 | Area | Current evidence and gap |
 | --- | --- |
 | Independent references | MPEG-2 uses FFmpeg software or optional VDPAU. AV1 uses dav1d and VP9 uses libvpx. For future codecs choose an independent decoder with matching depth, chroma sampling and output order |
-| Native decode/reference layout and export | Progressive MPEG-2 shares uncompressed block-linear NV12 VRAM for decode, reference reads and EGL sampling in the preview. AV1 has direct decode and references with CPU comparison. VP9 shares decode/reference VRAM with a GLES shader through an R8 linear DMA-BUF byte view at 8/10/12 bits. The VP9 native EGL probe matches the block height in the modifier to the decoded layout, but finds a storage-width-dependent intra-GOB mismatch. No as-is native export is verified. Other codec/layout combinations need verification |
+| Native decode/reference layout and export | Progressive MPEG-2 shares uncompressed block-linear NV12 VRAM for decode, reference reads and EGL sampling in the preview. AV1 has direct decode and references with CPU comparison. VP9 shares decode/reference VRAM with a GLES shader through an R8 linear DMA-BUF byte view at 8/10/12 bits. Native EGL sampling also passes with VP9 descriptor byte 0xeb set to 9 for NV12 and 2 for P010/P012. The [Vulkan VP9 trace](vp9-vulkan.md) verified as-is export for NV12, P010 and P012. Other codec/layout combinations need verification |
 | DMA-BUF test scope | Compatibility suite tests export and EGL import using synthetic allocations. Decode fixtures should also verify full-precision export, modifier, offsets/strides, consumer sampling and fence lifetime |
 | Post-processing and metadata | NVIDIA VDPAU advertises mixer deinterlacing, inverse telecine, noise reduction, sharpness, luma key and scaling capabilities by feature set. The direct test suite has no corresponding mixer coverage. Track these separately from codec tools such as AV1 super-resolution and film grain |
 | Decoder diagnostics and scheduling | The app reports RM capability bits and engine classes for inventory. Per-picture error/concealment reporting, AVC/HEVC decode statistics, concurrent sessions, and engine selection beyond NVDEC0 have no regression coverage. |

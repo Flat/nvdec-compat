@@ -166,7 +166,7 @@ static void read_sequence(struct mpeg2_reader *reader, struct bits *bits)
         26,27,29,34,38,46,56,69, 27,29,35,38,46,56,69,83
     };
     nvdec_mpeg2_pic_s *sequence = &reader->sequence;
-    reader->progressive_420 = 0;
+    reader->progressive_420 = reader->mpeg1;
     sequence->FrameWidth = bits_get(bits, 12);
     sequence->FrameHeight = bits_get(bits, 12);
     bits_get(bits, 27);
@@ -267,6 +267,8 @@ int mpeg2_next_picture(struct mpeg2_reader *reader, struct mpeg2_picture *pictur
         if (code == 0xb3)
             read_sequence(reader, &bits);
         else if (code == 0xb5) {
+            if (reader->mpeg1)
+                return -ENOTSUP;
             int rc = read_extension(reader, picture, have_picture, &have_coding, &bits);
             if (rc)
                 return rc;
@@ -279,6 +281,26 @@ int mpeg2_next_picture(struct mpeg2_reader *reader, struct mpeg2_picture *pictur
             if (picture->setup.picture_coding_type < MPEG2_PICTURE_I ||
                 picture->setup.picture_coding_type > MPEG2_PICTURE_B)
                 return -ENOTSUP;
+            if (reader->mpeg1) {
+                nvdec_mpeg2_pic_s *setup = &picture->setup;
+                setup->picture_structure = 3;
+                setup->frame_pred_frame_dct = 1;
+                bits_get(&bits, 16); /* vbv_delay */
+                memset(setup->f_code, 15, sizeof setup->f_code);
+                if (setup->picture_coding_type != MPEG2_PICTURE_I) {
+                    setup->full_pel_fwd_vector = bits_get(&bits, 1);
+                    setup->f_code[0] = setup->f_code[1] = bits_get(&bits, 3);
+                    if (!setup->f_code[0])
+                        return -EINVAL;
+                }
+                if (setup->picture_coding_type == MPEG2_PICTURE_B) {
+                    setup->full_pel_bwd_vector = bits_get(&bits, 1);
+                    setup->f_code[2] = setup->f_code[3] = bits_get(&bits, 3);
+                    if (!setup->f_code[2])
+                        return -EINVAL;
+                }
+                have_coding = 1;
+            }
             have_picture = 1;
         } else if (is_slice) {
             if (!have_coding || !bits.bytes)

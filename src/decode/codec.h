@@ -33,7 +33,9 @@ int compare_tiled_420_4row_gob(FILE *reference, const void *surface, unsigned by
                               struct decode_result *result);
 int compare_nv12(FILE *reference, const void *surface, struct decode_result *result);
 int mpeg2_test(struct channel *c, const char *dir, const char *sample, const char *reference,
-               struct decode_result *result);
+               bool mpeg1, struct decode_result *result);
+int mpeg4_test(struct channel *channel, const char *dir, const char *sample, const char *reference,
+               bool expect_b, struct decode_result *result);
 int vc1_test(struct channel *channel, const char *dir, const char *sample, const char *reference,
              struct decode_result *result);
 int hevc_test(struct channel *channel, const char *dir, const char *sample, const char *reference,
@@ -42,8 +44,12 @@ int h264_test(struct channel *channel, const char *dir, const char *sample, cons
               struct decode_result *result);
 int vp8_test(struct channel *channel, const char *dir, const char *sample, const char *reference,
              struct decode_result *result);
+enum vp9_native_mode {
+    VP9_NATIVE_OFF, VP9_NATIVE_FULL, VP9_NATIVE_ZERO, VP9_NATIVE_OMIT, VP9_NATIVE_HOST
+};
+
 int vp9_test(struct channel *c, const char *dir, const char *sample, const char *reference,
-             unsigned depth, bool display, bool native_display, bool show_mismatch, struct decode_result *result);
+             unsigned depth, bool display, enum vp9_native_mode native_mode, bool show_mismatch, struct decode_result *result);
 int av1_check_plan(const char *dir, unsigned depth);
 int av1_test_inter(struct channel *c, const char *dir, const char *sample, const char *reference,
                    const char *clean_reference, unsigned depth, struct decode_result *result);
