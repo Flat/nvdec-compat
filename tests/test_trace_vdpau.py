@@ -1,0 +1,76 @@
+"""Exercise the batch launcher without a GPU, display or installed clients."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+
+
+class TraceBatch(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        source = Path(__file__).resolve().parents[1] / "src/trace/trace-vdpau.py"
+        self.script = self.root / "trace-vdpau"
+        shutil.copyfile(source, self.script)
+        (self.root / "rmtrace.so").touch()
+        self.program("nvdec_compat", 'echo "report $@"')
+        for name in ("ffmpeg", "mpv"):
+            self.program(name, """
+echo "$@"
+echo ioctl > "$RMTRACE_OUT"
+case "$*" in
+    *slow.ts*) exec sleep 10 ;;
+    *error.ts*) exit 23 ;;
+    *empty.ts*) exit 0 ;;
+esac
+printf 'submission=1\\n  picture setup va=0x1 bytes=0 unavailable\\n  picture setup va=0x2 bytes=64 requested=64\\n' > "$RMTRACE_NVDEC"
+""")
+        self.archive = self.root / "result.tar.gz"
+
+    def program(self, name, body):
+        path = self.root / name
+        path.write_text("#!/bin/sh\n" + body + "\n")
+        path.chmod(0o700)
+
+    def launch(self, *args):
+        return subprocess.run([sys.executable, self.script, "-o", self.archive, *args],
+                              env=dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}"),
+                              cwd=self.root, capture_output=True, text=True, timeout=6)
+
+    def test_partial_archive(self):
+        for name in ("error.ts", "slow.ts", "empty.ts", "working video.ivf", "reference.nv12"):
+            (self.root / name).touch()
+        result = self.launch("--samples", ".", "--timeout", "1")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.archive.stat().st_mode & 0o777, 0o600)
+        with tarfile.open(self.archive) as archive:
+            summary = archive.extractfile("capture.txt").read().decode()
+            self.assertIn("captures=4 passed=1 incomplete=3", summary)
+            self.assertIn("exit=124", summary)
+            self.assertIn("exit=23", summary)
+            self.assertIn("004 PASS 'working video.ivf' exit=0 pushbuffers=1 picture_setups=1", summary)
+            self.assertIn(b"--info-only", archive.extractfile("report.txt").read())
+            self.assertIn(b"+vdpau", archive.extractfile("004/vdpau.log").read())
+            self.assertNotIn("reference.nv12", summary)
+
+    def test_explicit_mpv_and_exclusive_output(self):
+        (self.root / "a.ts").touch()
+        result = self.launch("--client", "mpv", "--frames", "3", "a.ts", "a.ts")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with tarfile.open(self.archive) as archive:
+            for index in ("001", "002"):
+                log = archive.extractfile(f"{index}/vdpau.log").read()
+                self.assertIn(b"--frames=3", log)
+                self.assertIn(b"--hwdec=vdpau", log)
+        before = self.archive.read_bytes()
+        self.assertNotEqual(self.launch("a.ts").returncode, 0)
+        self.assertEqual(before, self.archive.read_bytes())
+
+
+if __name__ == "__main__":
+    unittest.main()

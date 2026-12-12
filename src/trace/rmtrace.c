@@ -24,6 +24,7 @@
  */
 #define _GNU_SOURCE
 #include "submission.h"
+#include "../nvdec_classes.h"
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -152,10 +153,8 @@ static const char *class_name(uint32_t c)
     case 0x90f1: return "FERMI_VASPACE_A";
     case 0xa06c: return "KEPLER_CHANNEL_GROUP_A";
     case 0xc361: case 0xc661: case 0xc761: return "USERMODE_x";
-    case 0xc46f: case 0xc56f: case 0xc86f: case 0xc96f: case 0xca6f: return "CHANNEL_GPFIFO_x";
-    case 0xd1b0: case 0xcfb0: case 0xcdb0: case 0xc9b0: case 0xb8b0:
-    case 0xc7b0: case 0xc6b0: case 0xc4b0: return "NVDEC (in library's table)";
-    default: return "";
+    case 0xc06f: case 0xc46f: case 0xc56f: case 0xc86f: case 0xc96f: case 0xca6f: return "CHANNEL_GPFIFO_x";
+    default: return decoder_class(c) ? "NVDEC" : "";
     }
 }
 

@@ -17,18 +17,21 @@ EGL_DRM_LIBS = $(shell $(PKG_CONFIG) --libs egl glesv2 libdrm sdl2 gstreamer-cod
 WARNINGS = -std=gnu11 -Wall -Wextra
 CFLAGS ?= -O2
 
-COMPAT_SOURCES = main.c report.c rm.c channel.c dmabuf.c dmabuf_display.c \
-	decode/codec.c decode/mpeg2.c decode/mpeg2_ts.c decode/mpeg4.c decode/h264.c decode/hevc.c decode/vc1.c decode/vp8.c decode/av1.c decode/av1_grain.c decode/av1_stream.c decode/vp9.c decode/vp9_probs.c trace/vdpau.c
+COMPAT_SOURCES = main.c report.c rm.c rm_profile.c channel.c dmabuf.c dmabuf_display.c \
+	decode/codec.c decode/mpeg2.c decode/mpeg2_ts.c decode/mpeg4.c decode/h264.c decode/hevc.c decode/vc1.c decode/vp8.c decode/av1.c decode/av1_grain.c decode/av1_stream.c decode/vp9.c decode/vp9_probs.c
 OBJECTS = $(addprefix $(BUILD_DIR)/,$(COMPAT_SOURCES:.c=.o))
 TRACE_OBJECTS = $(addprefix $(BUILD_DIR)/trace/,rmtrace.o submission.o)
 MPEG1_REF_OBJECTS = $(BUILD_DIR)/trace/mpeg1_vdpau.o $(BUILD_DIR)/decode/mpeg2_ts.o
 
 .PHONY: all nvdec_compat mpeg1_vdpau_ref compat-samples compat-vc1-sample clean
 all: nvdec_compat
-nvdec_compat: $(BUILD_DIR)/nvdec_compat $(BUILD_DIR)/rmtrace.so
+nvdec_compat: $(BUILD_DIR)/nvdec_compat $(BUILD_DIR)/trace-vdpau
 mpeg1_vdpau_ref: $(BUILD_DIR)/mpeg1_vdpau_ref
 
-$(BUILD_DIR)/nvdec_compat: $(OBJECTS) | $(BUILD_DIR)/rmtrace.so
+$(BUILD_DIR)/trace-vdpau: src/trace/trace-vdpau.py | $(BUILD_DIR)/rmtrace.so
+	install -m 755 $< "$@"
+
+$(BUILD_DIR)/nvdec_compat: $(OBJECTS)
 	$(CC) $(LDFLAGS) $^ $(EGL_DRM_LIBS) -o $@
 
 $(BUILD_DIR)/rmtrace.so: $(TRACE_OBJECTS)
@@ -49,6 +52,16 @@ $(BUILD_DIR)/%.o: src/%.c
 	@mkdir -p "$(@D)"
 	$(CC) $(CPPFLAGS) -D_GNU_SOURCE -Isrc -Isrc/decode $(NV_CPPFLAGS) $(CFLAGS) $(EGL_DRM_CFLAGS) $(WARNINGS) -MMD -MP -c $< -o $@
 
+.PHONY: rm-abi check-rm-profile
+check-rm-profile: $(BUILD_DIR)/rm_profile.o
+	$(CC) -Isrc $(NV_CPPFLAGS) $(CFLAGS) $(WARNINGS) -UNDEBUG tests/rm_profile.c $< -o "$(BUILD_DIR)/check-rm-profile"
+	"$(BUILD_DIR)/check-rm-profile"
+
+rm-abi:
+	@mkdir -p "$(BUILD_DIR)"
+	$(CC) -Isrc -I"$(OPEN_GPU_KERNEL_MODULES)/kernel-open/nvidia-drm" $(NV_CPPFLAGS) $(CFLAGS) $(WARNINGS) tests/rm_abi.c -o "$(BUILD_DIR)/rm-abi"
+	"$(BUILD_DIR)/rm-abi"
+
 compat-samples:
 	./samples/gencompat.sh --av1-variants
 
@@ -56,7 +69,7 @@ compat-vc1-sample:
 	sh ./samples/genvc1.sh
 
 clean:
-	rm -f -- "$(BUILD_DIR)/nvdec_compat" "$(BUILD_DIR)/rmtrace.so" "$(BUILD_DIR)/mpeg1_vdpau_ref" \
+	rm -f -- "$(BUILD_DIR)/check-rm-profile" "$(BUILD_DIR)/rm-abi" "$(BUILD_DIR)/nvdec_compat" "$(BUILD_DIR)/rmtrace.so" "$(BUILD_DIR)/trace-vdpau" "$(BUILD_DIR)/mpeg1_vdpau_ref" \
 		$(OBJECTS) $(OBJECTS:.o=.d) $(TRACE_OBJECTS) $(TRACE_OBJECTS:.o=.d) \
 		$(MPEG1_REF_OBJECTS) $(MPEG1_REF_OBJECTS:.o=.d)
 

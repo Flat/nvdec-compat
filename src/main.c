@@ -1,7 +1,6 @@
 #include "codec.h"
 #include "dmabuf.h"
 #include "report.h"
-#include "trace/vdpau.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -11,9 +10,6 @@
 #include <string.h>
 #include <sys/utsname.h>
 #include <unistd.h>
-
-#include <class/clc661.h>
-#include <class/clcfb0.h>
 
 enum { MPEG2_SOFTWARE_MAX_DELTA = 6 };
 
@@ -25,7 +21,8 @@ struct codec_case {
     const char *grain_free_ref;
 };
 
-static int run_codec(const nv_ioctl_card_info_t *card, unsigned branch, const char *dir,
+static int run_codec(const nv_ioctl_card_info_t *card, unsigned branch, const struct rm_profile *profile,
+                     const char *dir,
                      const struct codec_case *test, bool vdpau, bool vp9_display, enum vp9_native_mode native_mode, bool show_mismatch)
 {
     struct rm_device rm;
@@ -54,7 +51,7 @@ static int run_codec(const nv_ioctl_card_info_t *card, unsigned branch, const ch
     else if (!vdpau && !av1 && !vp9 && !direct_display)
         limit = MPEG2_SOFTWARE_MAX_DELTA;
     if (!rc) {
-        rc = channel_open(&channel, &rm, NV2080_ENGINE_TYPE_NVDEC0);
+        rc = channel_open(&channel, &rm, profile);
         step = channel.step;
     }
     if (!rc) {
@@ -200,23 +197,9 @@ static int run_codec(const nv_ioctl_card_info_t *card, unsigned branch, const ch
     return rc && !skip;
 }
 
-static bool supported(const struct gpu_info *gpu, const char *version)
-{
-    if (strcmp(version, "615.78.08") ||
-        gpu->arch.architecture != NV2080_CTRL_MC_ARCH_INFO_ARCHITECTURE_GB200 ||
-        gpu->arch.implementation != NV2080_CTRL_MC_ARCH_INFO_IMPLEMENTATION_GB205 ||
-        !gpu_has_class(gpu, BLACKWELL_CHANNEL_GPFIFO_B) || !gpu_has_class(gpu, HOPPER_USERMODE_A) ||
-        !gpu_has_class(gpu, NVCFB0_VIDEO_DECODER))
-        return false;
-    for (unsigned i = 0; i < gpu->engines.engineCount; ++i)
-        if (gpu->engines.engineList[i] == NV2080_ENGINE_TYPE_NVDEC0)
-            return true;
-    return false;
-}
-
 static void usage(const char *app)
 {
-    printf("Usage: %s [--info-only] [--samples DIR] [--minor N] [--vdpau-reference] [--vp9-display | --vp9-native-display | --vp9-native-zero-header | --vp9-native-omit-header | --vp9-native-host | --vp9-show-mismatch] [--trace-vdpau INPUT ARCHIVE.tar.gz]\n", app);
+    printf("Usage: %s [--info-only] [--samples DIR] [--minor N] [--vdpau-reference] [--vp9-display | --vp9-native-display | --vp9-native-zero-header | --vp9-native-omit-header | --vp9-native-host | --vp9-show-mismatch]\n", app);
 }
 
 struct report_options {
@@ -226,9 +209,8 @@ struct report_options {
     long minor;
 };
 
-static int run_report(void *context)
+static int run_report(const struct report_options *options)
 {
-    const struct report_options *options = context;
     const char *dir = options->dir;
     bool info_only = options->info_only, vdpau = options->vdpau;
     long minor = options->minor;
@@ -270,7 +252,12 @@ static int run_report(void *context)
         } else {
             struct gpu_info gpu = {0};
             report_gpu(&rm, &gpu);
-            if (info_only || !supported(&gpu, version.versionString)) {
+            const struct rm_profile profile = rm_select_profile(&gpu, version.versionString);
+            if (profile.fifo)
+                printf("  RM fifo=%04x decoder=%04x engine=%#x submission=%s\n",
+                       profile.fifo, profile.decoder, profile.engine,
+                       profile.submission == RM_CA6F_TOKEN ? "CA6F token" : "unverified");
+            if (info_only || profile.submission == RM_DISCOVERY_ONLY) {
                 printf("  suite SKIP (%s)\n", info_only ? "info only" : "unverified driver/GPU/classes");
             } else {
                 static const struct codec_case cases[] = {
@@ -303,7 +290,7 @@ static int run_report(void *context)
                     { "VP9 12-bit moving", "vp9-inter-12bit.ivf", "vp9-inter-12bit.p012", NULL, 12, true, VP9_INTER, NULL },
                 };
                 for (size_t j = 0; j < sizeof cases / sizeof *cases; ++j)
-                    failures += run_codec(card, branch, dir, &cases[j], vdpau,
+                    failures += run_codec(card, branch, &profile, dir, &cases[j], vdpau,
                                           (options->vp9_display || options->native_mode) && cases[j].coverage == VP9_INTER,
                                           options->native_mode, options->show_mismatch);
                 for (unsigned depth = 8; depth <= 10; depth += 2) {
@@ -325,7 +312,6 @@ static int run_report(void *context)
 int main(int argc, char **argv)
 {
     struct report_options options = { .dir = "samples/compat", .minor = -1 };
-    const char *input = NULL, *archive = NULL;
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--info-only"))
             options.info_only = true;
@@ -355,14 +341,11 @@ int main(int argc, char **argv)
                 usage(argv[0]);
                 return 2;
             }
-        } else if (!strcmp(argv[i], "--trace-vdpau") && !input && i + 2 < argc) {
-            input = argv[++i];
-            archive = argv[++i];
         } else {
             usage(argv[0]);
             return strcmp(argv[i], "--help") ? 2 : 0;
         }
     }
 
-    return input ? trace_vdpau(input, archive, run_report, &options) : run_report(&options);
+    return run_report(&options);
 }

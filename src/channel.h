@@ -1,6 +1,6 @@
 #ifndef COMPAT_CHANNEL_H
 #define COMPAT_CHANNEL_H
-#include "rm.h"
+#include "rm_profile.h"
 #include <nvmisc.h>
 #include <class/clca6f.h>
 #include <classes/video/clc9b0.h>
@@ -29,7 +29,7 @@ struct channel {
     uint32_t token, put;
 };
 
-int channel_open(struct channel *c, const struct rm_device *rm, NvU32 engine);
+int channel_open(struct channel *c, const struct rm_device *rm, const struct rm_profile *profile);
 void channel_close(struct channel *c);
 /* Serial suite only. Wait for each picture release before submitting another. */
 int channel_submit(struct channel *c, const uint32_t *words, size_t count);

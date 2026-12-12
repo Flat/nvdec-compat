@@ -19,26 +19,33 @@ static void print_list(const char *label, const NvU32 *values, unsigned count, i
     putchar('\n');
 }
 
-bool gpu_has_class(const struct gpu_info *info, NvU32 cls)
-{
-    for (unsigned i = 0; i < info->classes.numClasses; ++i)
-        if (info->classes.classList[i] == cls)
-            return true;
-    return false;
-}
+/* R580 ctrl2080gpu.h includes a Unicode alternative in the name union.
+ * The ASCII request and result occupy the same prefix in both layouts. */
+struct gpu_name_before_595 {
+    NvU32 flags;
+    union {
+        NvU8 ascii[NV2080_GPU_MAX_NAME_STRING_LENGTH];
+        NvU16 unicode[NV2080_GPU_MAX_NAME_STRING_LENGTH];
+    } text;
+};
+_Static_assert(sizeof(struct gpu_name_before_595) == 0x84, "R580 name ABI");
+_Static_assert(sizeof(NV2080_CTRL_GPU_GET_NAME_STRING_PARAMS) == 0x44 &&
+               offsetof(NV2080_CTRL_GPU_GET_NAME_STRING_PARAMS, gpuNameString.ascii) ==
+               offsetof(struct gpu_name_before_595, text.ascii), "R595+ ASCII name prefix");
 
 void report_gpu(const struct rm_device *rm, struct gpu_info *info)
 {
     const nv_ioctl_card_info_t *card = &rm->card;
     const nv_pci_info_t *pci = &card->pci_info;
-    NV2080_CTRL_GPU_GET_NAME_STRING_PARAMS name = {0};
+    struct gpu_name_before_595 name = {0};
+    NvU32 bytes = rm->branch < 595 ? sizeof name : sizeof(NV2080_CTRL_GPU_GET_NAME_STRING_PARAMS);
     int rc = rm_control(rm->ctl, rm->client, rm->subdevice,
-                        NV2080_CTRL_CMD_GPU_GET_NAME_STRING, &name, sizeof name);
-    name.gpuNameString.ascii[sizeof name.gpuNameString.ascii - 1] = 0;
+                        NV2080_CTRL_CMD_GPU_GET_NAME_STRING, &name, bytes);
+    name.text.ascii[sizeof name.text.ascii - 1] = 0;
     printf("GPU %u %04x:%02x:%02x.%u [%04x:%04x] id=%08x %s\n",
            card->minor_number, pci->domain, pci->bus, pci->slot, pci->function,
            pci->vendor_id, pci->device_id, card->gpu_id,
-           rc ? "name unavailable" : (const char *)name.gpuNameString.ascii);
+           rc ? "name unavailable" : (const char *)name.text.ascii);
     rc = rm_control(rm->ctl, rm->client, rm->subdevice, NV2080_CTRL_CMD_MC_GET_ARCH_INFO,
                     &info->arch, sizeof info->arch);
     if (rc) {

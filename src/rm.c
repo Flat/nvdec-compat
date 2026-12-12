@@ -67,11 +67,10 @@ static int alloc_for_driver(int fd, unsigned branch, NvHandle client, NvHandle p
     return rc ? rc : (int)status;
 }
 
-int rm_alloc(int fd, NvHandle client, NvHandle parent, NvHandle *handle, NvU32 cls,
+int rm_alloc(const struct rm_device *rm, NvHandle parent, NvHandle *handle, NvU32 cls,
              void *params, NvU32 size)
 {
-    /* Test submissions are gated to the known current envelope. */
-    return alloc_for_driver(fd, 535, client, parent, handle, cls, params, size);
+    return alloc_for_driver(rm->ctl, rm->branch, rm->client, parent, handle, cls, params, size);
 }
 
 int rm_control(int fd, NvHandle client, NvHandle object, NvU32 cmd, void *params, NvU32 size)
@@ -100,7 +99,7 @@ static int open_gpu(unsigned minor)
 
 int rm_open(struct rm_device *rm, const nv_ioctl_card_info_t *card, unsigned branch)
 {
-    *rm = (struct rm_device){ .ctl = -1, .gpu_fd = -1, .card = *card };
+    *rm = (struct rm_device){ .ctl = -1, .gpu_fd = -1, .branch = branch, .card = *card };
     rm->step = "select RM version";
     if (branch < 470)
         return -ENOTSUP;

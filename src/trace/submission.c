@@ -15,6 +15,7 @@
 #include <vdpau/vdpau_x11.h>
 #include <alloc/alloc_channel.h>
 #include <class/clca6f.h>
+#include "../nvdec_classes.h"
 #include <classes/video/clc9b0.h>
 #include <classes/video/nvdec_drv.h>
 
@@ -64,17 +65,6 @@ static uint64_t quad(const uint8_t *buf, size_t offset)
     return v;
 }
 
-static bool decoder_class(uint32_t cls)
-{
-    switch (cls) {
-    case 0xb8b0: case 0xc4b0: case 0xc6b0: case 0xc7b0: case 0xc9b0:
-    case 0xcdb0: case 0xceb0: case 0xcfb0: case 0xd1b0: case 0xd2b0:
-        return true;
-    default:
-        return false;
-    }
-}
-
 static void remember_cpu(uint32_t client, uint32_t memory, int fd,
                          uint64_t offset, uint64_t length, uint64_t delta)
 {
@@ -104,6 +94,22 @@ static void forget_object(uint32_t client, uint32_t handle)
         }
 }
 
+/* R580 alloc_channel.h predates hHandleVASpace. params_size can be a
+ * snapshot length when RM infers the allocation size from the class. */
+static bool channel_uses_580_layout(const uint8_t *out, size_t size)
+{
+    uint32_t declared = size == 48 ? word(out, 32) : size == 32 ? word(out, 24) : 0;
+    if (declared)
+        return declared == 0x170;
+    FILE *version = fopen("/sys/module/nvidia/version", "r");
+    if (!version)
+        return false;
+    unsigned branch = 0;
+    int parsed = fscanf(version, "%u", &branch);
+    fclose(version);
+    return parsed == 1 && branch == 580;
+}
+
 void submission_ioctl(unsigned nr, const uint8_t *out, size_t size,
                       const uint8_t *params, size_t params_size)
 {
@@ -128,9 +134,12 @@ void submission_ioctl(unsigned nr, const uint8_t *out, size_t size,
                 if (!fifos[i].entries) {
                     fifos[i] = (struct fifo){ .client = client, .channel = handle, .entries = entries,
                         .ring = quad(params, offsetof(NV_CHANNEL_ALLOC_PARAMS, gpFifoOffset)) };
-                    if (params_size >= offsetof(NV_CHANNEL_ALLOC_PARAMS, userdOffset) + 8) {
-                        fifos[i].userd = word(params, offsetof(NV_CHANNEL_ALLOC_PARAMS, hUserdMemory));
-                        fifos[i].userd_offset = quad(params, offsetof(NV_CHANNEL_ALLOC_PARAMS, userdOffset));
+                    bool old = channel_uses_580_layout(out, size);
+                    size_t memory = old ? 0x20 : offsetof(NV_CHANNEL_ALLOC_PARAMS, hUserdMemory);
+                    size_t offset = old ? 0x40 : offsetof(NV_CHANNEL_ALLOC_PARAMS, userdOffset);
+                    if (params_size >= offset + 8) {
+                        fifos[i].userd = word(params, memory);
+                        fifos[i].userd_offset = quad(params, offset);
                     }
                     for (unsigned j = 0; j < 8; ++j)
                         fifos[i].subchannel[j].codec = UINT32_MAX;

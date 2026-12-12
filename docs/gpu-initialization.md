@@ -2,6 +2,8 @@
 
 This sequence was exercised on Linux x86-64 with a GeForce RTX 5070 and driver 615.78.08. Use the [RM ioctl ABI](rm-kernel-api.md) for the calls. The GPU object classes and firmware ABI can change with the GPU generation.
 
+For Pascal and older driver ABIs, see [RM portability and the GTX 1060 investigation](rm-portability.md).
+
 ## Select and attach the GPU
 
 1. Open `/dev/nvidiactl`. Use `CHECK_VERSION_STR` in strict mode with the version of the loaded kernel module. Query `CARD_INFO` and select a valid entry by PCI address or Linux minor.

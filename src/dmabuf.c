@@ -141,7 +141,7 @@ int dmabuf_alloc_vram(const struct rm_device *rm, NvHandle handle, size_t size)
         .attr = DRF_DEF(OS32, _ATTR, _PHYSICALITY, _CONTIGUOUS) |
                 DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _BIG) | DRF_DEF(OS32, _ATTR, _FORMAT, _BLOCK_LINEAR),
     };
-    return rm_alloc(rm->ctl, rm->client, rm->device, &handle, NV01_MEMORY_LOCAL_USER, &params, 0);
+    return rm_alloc(rm, rm->device, &handle, NV01_MEMORY_LOCAL_USER, &params, 0);
 }
 
 static bool probe_egl(EGLDisplay display, const struct image_format *format, int fd,

@@ -13,5 +13,4 @@ struct gpu_info {
 };
 
 void report_gpu(const struct rm_device *rm, struct gpu_info *info);
-bool gpu_has_class(const struct gpu_info *info, NvU32 cls);
 #endif

@@ -12,7 +12,6 @@
 #include <class/cl50a0.h>
 #include <class/clc361.h>
 #include <class/clc661.h>
-#include <class/clcfb0.h>
 #include <ctrl/ctrl0080/ctrl0080dma.h>
 #include <ctrl/ctrl906f.h>
 #include <ctrl/ctrla06f/ctrla06fgpfifo.h>
@@ -79,20 +78,23 @@ int channel_wait(const struct channel *c, size_t offset, uint32_t value)
 
 #define CHECK(expr, label) do { c->step = (label); int rc = (expr); if (rc) return rc; } while (0)
 
-int channel_open(struct channel *c, const struct rm_device *rm, NvU32 engine)
+int channel_open(struct channel *c, const struct rm_device *rm, const struct rm_profile *profile)
 {
-    *c = (struct channel){ .rm = rm };
+    *c = (struct channel){ .rm = rm, .step = "select channel submission" };
+    if (!profile || profile->submission != RM_CA6F_TOKEN)
+        return -ENOTSUP;
+    NvU32 engine = profile->engine;
     NvHandle hClient = rm->client, hDev = rm->device, hSub = rm->subdevice;
     NvHandle hVA = H_VA, h;
     int minor = rm->card.minor_number;
     uint64_t ring_va;
     /* ---- 2. VA space and usermode (doorbell) ---- */
     NV_MEMORY_VIRTUAL_ALLOCATION_PARAMS va_space = {0};
-    CHECK(rm_alloc(rm->ctl, hClient, hDev, &hVA, NV01_MEMORY_VIRTUAL, &va_space, 0), "alloc NV01_MEMORY_VIRTUAL");
+    CHECK(rm_alloc(rm, hDev, &hVA, NV01_MEMORY_VIRTUAL, &va_space, 0), "alloc NV01_MEMORY_VIRTUAL");
 
     NV_HOPPER_USERMODE_A_PARAMS usermode = { .bBar1Mapping = NV_TRUE };
     h = H_USERMODE;
-    CHECK(rm_alloc(rm->ctl, hClient, hSub, &h, HOPPER_USERMODE_A, &usermode, 0), "alloc usermode");
+    CHECK(rm_alloc(rm, hSub, &h, profile->usermode, &usermode, 0), "alloc usermode");
     CHECK(rm_map_cpu(rm->ctl, minor, hClient, hSub, H_USERMODE, NVC361_NV_USERMODE__SIZE, &c->usermode), "map usermode");
 
     /* ---- 3. error notifier: sysmem + VA map + ctx-dma ---- */
@@ -107,7 +109,7 @@ int channel_open(struct channel *c, const struct rm_device *rm, NvU32 engine)
         .limit = ERROR_NOTIFIER_BYTES - 1,
     };
     h = H_ERRCTX;
-    CHECK(rm_alloc(rm->ctl, hClient, hDev, &h, NV01_CONTEXT_DMA_FROM_MEMORY, &error_dma, 0), "alloc ctx-dma");
+    CHECK(rm_alloc(rm, hDev, &h, NV01_CONTEXT_DMA_FROM_MEMORY, &error_dma, 0), "alloc ctx-dma");
 
     /* ---- 4. push buffer: NV50 virtual range + 64 KiB sysmem mapped into it ---- */
     NV_MEMORY_ALLOCATION_PARAMS pb_virtual = {
@@ -120,7 +122,7 @@ int channel_open(struct channel *c, const struct rm_device *rm, NvU32 engine)
         .alignment = 0x2000,
     };
     h = H_PBVIRT;
-    CHECK(rm_alloc(rm->ctl, hClient, hDev, &h, NV50_MEMORY_VIRTUAL, &pb_virtual, 0),
+    CHECK(rm_alloc(rm, hDev, &h, NV50_MEMORY_VIRTUAL, &pb_virtual, 0),
           "alloc push-buffer virtual range");
     CHECK(rm_sysmem_alloc(rm->gpu_fd, hClient, hDev, H_PBMEM, PUSHBUFFER_BYTES,
                            SYS_NONCONTIGUOUS | DRF_DEF(OS02, _FLAGS, _COHERENCY, _WRITE_COMBINE),
@@ -140,7 +142,7 @@ int channel_open(struct channel *c, const struct rm_device *rm, NvU32 engine)
         .alignment = USERD_BYTES,
     };
     h = H_USERD;
-    CHECK(rm_alloc(rm->ctl, hClient, hDev, &h, NV01_MEMORY_LOCAL_USER, &userd, 0), "alloc USERD");
+    CHECK(rm_alloc(rm, hDev, &h, NV01_MEMORY_LOCAL_USER, &userd, 0), "alloc USERD");
     CHECK(rm_map_cpu(rm->ctl, minor, hClient, hSub, H_USERD, USERD_BYTES, &c->userd), "map USERD");
 
     /* ---- 6. the channel ---- */
@@ -153,7 +155,7 @@ int channel_open(struct channel *c, const struct rm_device *rm, NvU32 engine)
         .engineType = engine,
     };
     h = H_CHAN;
-    CHECK(rm_alloc(rm->ctl, hClient, hDev, &h, BLACKWELL_CHANNEL_GPFIFO_B, &channel, 0), "alloc channel");
+    CHECK(rm_alloc(rm, hDev, &h, profile->fifo, &channel, 0), "alloc channel");
 
     NVA06F_CTRL_BIND_PARAMS bind = { .engineType = engine };
     CHECK(rm_control(rm->ctl, hClient, H_CHAN, NVA06F_CTRL_CMD_BIND, &bind, sizeof bind), "channel bind");
@@ -174,7 +176,7 @@ int channel_open(struct channel *c, const struct rm_device *rm, NvU32 engine)
         .engineInstance = NV2080_ENGINE_TYPE_NVDEC_IDX(engine),
     };
     h = H_NVDEC;
-    CHECK(rm_alloc(rm->ctl, hClient, H_CHAN, &h, NVCFB0_VIDEO_DECODER, &decoder, 0), "alloc NVDEC object");
+    CHECK(rm_alloc(rm, H_CHAN, &h, profile->decoder, &decoder, 0), "alloc NVDEC object");
     NV906F_CTRL_GET_CLASS_ENGINEID_PARAMS engine_id = { .hObject = H_NVDEC };
     CHECK(rm_control(rm->ctl, hClient, H_CHAN, NV906F_CTRL_GET_CLASS_ENGINEID, &engine_id, sizeof engine_id), "get class engine id");
 
@@ -239,7 +241,7 @@ int channel_surface(const struct channel *c, NvHandle handle, size_t size, rm_ma
                 DRF_DEF(OS32, _ATTR, _COHERENCY, _WRITE_COMBINE),
         .size = size, .alignment = 0x100,
     };
-    int rc = rm_alloc(rm->ctl, rm->client, rm->device, &handle, NV01_MEMORY_LOCAL_USER, &params, 0);
+    int rc = rm_alloc(rm, rm->device, &handle, NV01_MEMORY_LOCAL_USER, &params, 0);
     if (rc)
         return rc;
     rc = rm_map_cpu(rm->ctl, rm->card.minor_number, rm->client, rm->subdevice, handle, size, map);

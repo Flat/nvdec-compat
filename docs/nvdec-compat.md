@@ -15,16 +15,45 @@ Copy the report from stdout into the issue. Use `--info-only` to collect invento
 
 ## Capture a VDPAU trace
 
-On an NVIDIA X11 display, select a local video file and a new archive path. This mode works independently of the kernel-only test allowlist.
+Run the Python 3 script installed alongside `rmtrace.so` and `nvdec_compat` by
+`make nvdec_compat`. It replaces the previous single-file `--trace-vdpau`
+option. Use an NVIDIA X11 display and an existing VDPAU-capable FFmpeg or
+mpv. The selected display determines the VDPAU device. `--minor` filters
+only the report. The capture runs independently of the direct decoder allowlist.
 
 ```sh
-./build/nvdec_compat --info-only --trace-vdpau samples/compat/mpeg2-ipb.ts mpeg2-vdpau.tar.gz
-tar -tzf mpeg2-vdpau.tar.gz
+# All generated videos in samples/compat, one archive
+./build/trace-vdpau -o traces.tar.gz
+# Just the requested inputs
+./build/trace-vdpau --frames 8 -o short.tar.gz samples/compat/mpeg2-ipb.ts samples/compat/hevc-ip.hevc
+# mpv uses its native VDPAU output and can open a window per video
+./build/trace-vdpau --client mpv --samples /path/to/videos -o mpv.tar.gz
+tar -xOzf traces.tar.gz capture.txt
 ```
 
-The launcher uses FFmpeg as the VDPAU client, selects the NVIDIA backend, and requests up to 16 output frames in the VDPAU hardware pixel format. The selected X display determines the VDPAU GPU. `--minor` filters only the inventory. FFmpeg must have VDPAU support, and `tar` must be available for packaging. Omit `--info-only` to include the full compatibility suite when it is enabled.
+With no explicit files the script selects videos in the sample directory
+by suffix, skipping raw references, CDFs and other sidecars. It does not
+recurse. Explicit local files can have other extensions. Each gets a fresh
+process with the NVIDIA backend and tracer preloaded. FFmpeg requests VDPAU
+frames and discards the output. mpv uses `--hwdec=vdpau --vo=vdpau` with
+software fallback disabled. Defaults are 16 output frames and a 60-second
+timeout per process. Adjust with `--frames` and `--timeout`.
 
-The archive includes `report.txt`, `rmtrace.log`, `vdpau.log`, `nvdec.log`, and `capture.txt`. The last file records the client exit status and the number of captured pushbuffers and picture setups. Failed or empty captures retain the archive and return nonzero. Review the logs before sharing. They can include local filenames, process addresses and raw buffers, including bytes adjacent to a firmware descriptor.
+The archive contains one `report.txt` (inventory by default, or enabled direct
+tests with `--full-report`) and a top-level `capture.txt` mapping numbered
+directories to filenames and results. Each directory contains `rmtrace.log`,
+`nvdec.log`, `vdpau.log` (client output) and its own `capture.txt`. The
+script refuses to overwrite existing archives. It returns nonzero for
+a failed report or any incomplete capture and keeps the archive. A client
+failure, timeout, empty RM log or absence of pushbuffers or readable picture
+setups makes that input incomplete. PASS confirms capture, not pixel accuracy.
+
+On the RTX 5070 with driver 615.78.08, FFmpeg captured 25 of 27 fixtures.
+MPEG-1 and VP8 produced no VDPAU submissions through either client here.
+The optional MPEG-1 reference generator remains separate from tracing.
+Review the archive before sharing. It excludes the input files, but logs
+can contain paths, process addresses, compressed video data and bytes adjacent
+to firmware descriptors.
 
 `nvdec.log` contains GPFIFO entries' command words in hexadecimal and picture setup bytes resolved from `SET_DRV_PIC_SETUP_OFFSET`. Each entry identifies the render call, RM client, channel, decoder, ring slot, and GPU address. Capture follows RM mappings and snapshots the NVDEC ring after the VDPAU decoder render callback. It uses the known MPEG-2 struct length, or a bounded read ending at the slice-table address or mapping limit for other formats. The log identifies the sizing rule. Setup bytes captured with a mapping window can include adjacent data.
 
@@ -84,4 +113,4 @@ See the [codec feature coverage matrix](nvdec-codec-coverage.md) for the publish
 
 The inventory and report are in [report.c](../src/report.c), the typed ioctl layer in [rm.c](../src/rm.c), and channel submission in [channel.c](../src/channel.c). The codec cases live in [mpeg2.c](../src/decode/mpeg2.c) and [av1.c](../src/decode/av1.c), with shared NV12 comparison in [codec.c](../src/decode/codec.c). [dmabuf.c](../src/dmabuf.c) handles DRM export and EGL import.
 
-The [trace launcher](../src/trace/vdpau.c) and [preload tracer](../src/trace/rmtrace.c) live in `src/trace`. Use `BUILD_DIR` to override the default build directory.
+The [batch script](../src/trace/trace-vdpau.py) and [preload tracer](../src/trace/rmtrace.c) live in `src/trace`. Use `BUILD_DIR` to override the default build directory.

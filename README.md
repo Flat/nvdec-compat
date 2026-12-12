@@ -33,17 +33,19 @@ vaapi-nvidia-driver/
 ├── nvrm.c                    # Wrapper for Core RM API
 ├── nvdec_info.c              # Sample vdpauinfo implementation using nvrm.
 ├── src/decode/              # Codec-specific compat tests
-├── src/trace/               # VDPAU client launcher and RM ioctl tracer
+├── src/trace/               # Batch capture script and RM ioctl tracer
 ├── Makefile                  # Build config
 └── README.md                 # This documentation
 
 ```
 Run `make` to build the compatibility app and preload tracer in `build/`. The older standalone experiments remain in the repository as reference code.
 
-To capture a VDPAU run and bundle it with the inventory report:
+Capture a set of VDPAU runs with the [batch tracer](docs/nvdec-compat.md#capture-a-vdpau-trace).
+The first command uses FFmpeg on the generated videos. The second uses mpv on two files.
 
 ```sh
-./build/nvdec_compat --info-only --trace-vdpau samples/compat/mpeg2-ipb.ts vdpau-trace.tar.gz
+./build/trace-vdpau -o vdpau-traces.tar.gz
+./build/trace-vdpau --client mpv -o mpv-traces.tar.gz samples/compat/{mpeg2-ipb.ts,h264-ip.h264}
 ```
 
 To preload the tracer in another client directly:
