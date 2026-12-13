@@ -63,3 +63,6 @@
 /.idea/misc.xml
 /.idea/vcs.xml
 /index.html
+
+# Local compatibility reports from GitHub issues
+/reports/
