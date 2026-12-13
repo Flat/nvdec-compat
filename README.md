@@ -97,7 +97,7 @@ Use a new filename for each run. If the tracer reports `INCOMPLETE`, it still ke
 
 **Review the archive before sharing it.** Logs can contain local paths, memory addresses and fragments of video data. Use the generated test videos to avoid sharing private recordings.
 
-Attach the reviewed `nvdec-traces.tar.gz` to your issue and mention your Linux distribution, the command you ran and any errors. If no archive was created, paste the terminal output instead.
+[Open a compatibility report](https://github.com/elFarto/nvdec-compat/issues/new?template=compatibility.yml), attach the reviewed `nvdec-traces.tar.gz`, and mention your Linux distribution, the command you ran and any errors. If no archive was created, paste the terminal output instead.
 
 ## Further reading
 
