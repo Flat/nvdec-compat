@@ -21,7 +21,7 @@ meson setup build -Dopen_gpu_doc=/path/to/open-gpu-doc -Dopen_gpu_kernel_modules
 
 The build reads DRM ioctl definitions from `kernel-open/nvidia-drm` and NVKMS layouts from `src/nvidia-modeset` in the selected kernel module checkout. The [DRM header selector](../src/nv_drm.h) handles both `nv_drm_common_ioctl.h` and the older `nvidia-drm-ioctl.h`. The NVIDIA header includes `<drm/drm.h>` from the Linux userspace headers.
 
-Copy the report from stdout into the issue. Use `--info-only` to collect inventory without submitting GPU tests, `--minor N` to choose one NVIDIA card, or `--samples DIR` to use another fixture directory. The report prints the kernel release, loaded NVIDIA driver and available GSP firmware version, GPU name and PCI IDs, architecture and revision, RM classes and engine IDs, and the raw NVDEC capability bytes per instance.
+For a report without traces, copy the output of `nvdec_compat` into the issue. Use `--info-only` to collect inventory without submitting GPU tests, `--minor N` to choose one NVIDIA card, or `--samples DIR` to use another fixture directory. The report prints the kernel release, loaded NVIDIA driver and available GSP firmware version, GPU name and PCI IDs, architecture and revision, RM classes and engine IDs, and the raw NVDEC capability bytes per instance.
 
 ### Predicted VDPAU capabilities
 
@@ -93,7 +93,7 @@ only the report. The capture runs independently of the direct decoder allowlist.
 ./build/trace-vdpau --frames 8 -o short.tar.gz samples/compat/mpeg2-ipb.ts samples/compat/hevc-ip.hevc
 # mpv uses its native VDPAU output and can open a window per video
 ./build/trace-vdpau --client mpv --samples /path/to/videos -o mpv.tar.gz
-tar -xOzf traces.tar.gz capture.txt
+tar -xOzf traces.tar.gz report.txt capture.txt
 ```
 
 With no explicit files the script selects videos in the sample directory
@@ -104,8 +104,13 @@ frames and discards the output. mpv uses `--hwdec=vdpau --vo=vdpau` with
 software fallback disabled. Defaults are 16 output frames and a 60-second
 timeout per process. Adjust with `--frames` and `--timeout`.
 
-The archive contains one `report.txt` (inventory by default, or enabled direct
-tests with `--full-report`) and a top-level `capture.txt` mapping numbered
+The tracer runs `nvdec_compat` once and saves its output and errors as
+`report.txt` in the archive. The default includes all enabled direct tests
+from `--samples`, even when you specify individual videos for tracing.
+Use `--info-only` to skip direct tests. The previous `--full-report` option
+still works. A failed compatibility run does not prevent trace collection.
+
+The top-level `capture.txt` records the report exit status and maps numbered
 directories to filenames and results. Each directory contains `rmtrace.log`,
 `nvdec.log`, `vdpau.log` (client output) and its own `capture.txt`. The
 script refuses to overwrite existing archives. It returns nonzero for

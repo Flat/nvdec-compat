@@ -54,9 +54,33 @@ printf 'submission=1\\n  picture setup va=0x1 bytes=0 unavailable\\n  picture se
             self.assertIn("exit=124", summary)
             self.assertIn("exit=23", summary)
             self.assertIn("004 PASS 'working video.ivf' exit=0 pushbuffers=1 picture_setups=1", summary)
-            self.assertIn(b"--info-only", archive.extractfile("report.txt").read())
+            self.assertEqual(archive.extractfile("report.txt").read(), b"report --samples .\n")
             self.assertIn(b"+vdpau", archive.extractfile("004/vdpau.log").read())
             self.assertNotIn("reference.nv12", summary)
+
+    def test_failed_report_keeps_results_and_captures(self):
+        (self.root / "a.ts").touch()
+        self.program("nvdec_compat", 'echo "$@"\necho "decode FAIL" >&2\nexit 1')
+        result = self.launch("--minor", "1", "a.ts")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        with tarfile.open(self.archive) as archive:
+            self.assertEqual(archive.extractfile("report.txt").read(),
+                             b"--samples samples/compat --minor 1\ndecode FAIL\n")
+            summary = archive.extractfile("capture.txt").read()
+            self.assertIn(b"report_exit=1", summary)
+            self.assertIn(b"captures=1 passed=1 incomplete=0", summary)
+            self.assertIn(b"submission=1", archive.extractfile("001/nvdec.log").read())
+
+    def test_report_modes(self):
+        (self.root / "a.ts").touch()
+        for flag in ("--info-only", "--full-report"):
+            with self.subTest(flag=flag):
+                result = self.launch(flag, "a.ts")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                with tarfile.open(self.archive) as archive:
+                    report = archive.extractfile("report.txt").read()
+                    self.assertEqual(b"--info-only" in report, flag == "--info-only")
+                self.archive.unlink()
 
     def test_explicit_mpv_and_exclusive_output(self):
         (self.root / "a.ts").touch()

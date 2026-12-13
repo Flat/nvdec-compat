@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Capture independent VDPAU decodes and a single NVIDIA inventory in a private archive."""
+"""Bundle the compatibility report and independent VDPAU captures in one archive."""
 import argparse
 import os
 from pathlib import Path
@@ -79,14 +79,14 @@ def collect(args, videos, build, stream):
         root = Path(temp).resolve()
         report = root / "report.txt"
         command = [build / "nvdec_compat", "--samples", args.samples]
-        if not args.full_report:
+        if args.info_only:
             command.append("--info-only")
         if args.minor is not None:
             command.extend(["--minor", str(args.minor)])
-        inventory = run(command, report, args.timeout)
+        report_status = run(command, report, args.timeout)
         print(report.read_text(errors="replace"), end="", flush=True)
         summary = [f"client={args.client} VDPAU_DRIVER=nvidia max_frames={args.frames} "
-                   f"timeout_seconds={args.timeout} report_exit={inventory}"]
+                   f"timeout_seconds={args.timeout} report_exit={report_status}"]
         passed = 0
         with tarfile.open(fileobj=stream, mode="w:gz") as archive:
             archive.add(report, "report.txt")
@@ -101,7 +101,7 @@ def collect(args, videos, build, stream):
             summary.append(f"captures={len(videos)} passed={passed} incomplete={len(videos) - passed}")
             (root / "capture.txt").write_text("\n".join(summary) + "\n")
             archive.add(root / "capture.txt", "capture.txt")
-        return inventory == 0 and passed == len(videos), passed
+        return report_status == 0 and passed == len(videos), passed
 
 
 def main():
@@ -111,7 +111,11 @@ def main():
     parser.add_argument("--frames", type=positive, default=16, help="output frames per video (16)")
     parser.add_argument("--timeout", type=positive, default=60, help="seconds per process (60)")
     parser.add_argument("--minor", type=int, help="filter the report only, DISPLAY selects VDPAU")
-    parser.add_argument("--full-report", action="store_true", help="run enabled direct tests too")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--info-only", action="store_true",
+                      help="collect inventory without rerunning compatibility tests")
+    mode.add_argument("--full-report", action="store_true",
+                      help="include enabled compatibility tests (default)")
     parser.add_argument("--samples", type=Path, default=Path("samples/compat"),
                         help="fixture directory (default samples/compat)")
     parser.add_argument("videos", type=Path, nargs="*", help="local files, default all fixture videos")
