@@ -6,7 +6,7 @@
 #include <string.h>
 #include <sys/mman.h>
 
-/* Blackwell single-tile AV1 decode. See docs/av1-nvdec.md for the firmware ABI. */
+/* Single-tile AV1 decode. See docs/av1-nvdec.md for the firmware ABI. */
 enum {
     H_SCRATCH = 0x70, H_DEST,
     SCRATCH_BYTES = 0x200000, CDF_WRITE = 0x2b000, CDF_READ = 0x2e000, CDF_BYTES = 0x3000,
@@ -51,7 +51,7 @@ struct av1_bindings {
 struct av1_picture_input {
     uint8_t *scratch;
     unsigned depth, cdf_category;
-    bool prepared, inter;
+    bool prepared, inter, extended_setup;
     struct av1_reconstruction *frames;
     struct av1_bindings *bindings;
     uint64_t scratch_va;
@@ -184,7 +184,7 @@ static int prepare_picture(const struct av1_stream_picture *picture, void *opaqu
     };
     nvdec_av1_pic_s desc = {
         .gptimer_timeout_value = 0x04d3f640,
-        .reserved12 = input->depth == 8 && !input->inter ? UINT16_MAX : 0,
+        .reserved12 = input->extended_setup && input->depth == 8 && !input->inter ? UINT16_MAX : 0,
         .stream_len = picture->tile_bytes < 16 ? 16 : picture->tile_bytes,
         .use_128x128_superblock = seq->use_128x128_superblock,
         .chroma_format = 1,
@@ -300,7 +300,7 @@ static int prepare_picture(const struct av1_stream_picture *picture, void *opaqu
             desc.ref_frame[i].sf = (scale_factors_reference_s){ IDENTITY_SCALE, IDENTITY_SCALE };
         }
     }
-    const GstAV1SegmentationParams *seg = &h->segmentation_params;
+    const typeof(h->segmentation_params) *seg = &h->segmentation_params;
     desc.segment_enabled = seg->segmentation_enabled;
     desc.segment_update_map = seg->segmentation_update_map;
     desc.segment_temporal_update = seg->segmentation_temporal_update;
@@ -321,11 +321,12 @@ static int prepare_picture(const struct av1_stream_picture *picture, void *opaqu
     if (input->inter)
         bind_av1_references(picture, input, &desc);
 
-    /* These undocumented fields differ between the two working traces.
-     * Keep them isolated from the parsed picture fields. */
-    desc.reserved_stat = input->depth == 8 ? 9 : 50;
-    if (input->depth == 10 || input->inter)
-        input->scratch[SETUP + 0x244] = 6;
+    /* All C7B0 captures leave these CFB0 layout fields clear. */
+    if (input->extended_setup) {
+        desc.reserved_stat = input->depth == 8 ? 9 : 50;
+        if (input->depth == 10 || input->inter)
+            input->scratch[SETUP + 0x244] = 6;
+    }
 
     /* Combined tile record used by the tested CFB0 firmware. */
     unsigned width_sb = (h->frame_width + sb - 1) / sb, height_sb = (TEST_HEIGHT + sb - 1) / sb;
@@ -355,12 +356,13 @@ static int prepare_picture(const struct av1_stream_picture *picture, void *opaqu
     return 0;
 }
 
-static int load_keyframe(const char *dir, const char *sample, uint8_t *scratch, unsigned depth)
+static int load_keyframe(const char *dir, const char *sample, uint8_t *scratch, unsigned depth,
+                         bool extended_setup)
 {
     FILE *file = fixture_open(dir, sample);
     if (!file)
         return -errno;
-    struct av1_picture_input input = { .scratch = scratch, .depth = depth };
+    struct av1_picture_input input = { .scratch = scratch, .depth = depth, .extended_setup = extended_setup };
     int rc = av1_read_ivf(file, prepare_picture, &input);
     fclose(file);
     if (rc || !input.prepared)
@@ -410,13 +412,13 @@ static int submit_picture(struct channel *c, uint64_t scratch, const struct av1_
                   DRF_DEF(C9B0, _SET_CONTROL_PARAMS, _TESTRUN_ENV, _PROD_RUN),
     };
     _Static_assert(CONTROL == 0x5205a, "captured AV1 control word");
-#define METHOD(method, data) PB_INC(SUBCH_NVDEC, method, 1), (data)
-#define ADDRESS(method, va) \
-    ((NVC46F_DMA_NONINCR_OPCODE_VALUE << 29) | (2u << 16) | (SUBCH_NVDEC << 13) | ((method) >> 2)), \
-    (uint32_t)((va) >> 8), (uint32_t)((va) >> 40)
+#define METHOD(method, data) { method, (data), NVDEC_WORD }
+#define ADDRESS(method, va) { method, (va), NVDEC_ADDRESS }
 #define PLANE_PAIR(n, va) ADDRESS(NVC9B0_SET_PICTURE_LUMA_OFFSET##n, va), \
                           ADDRESS(NVC9B0_SET_PICTURE_CHROMA_OFFSET##n, (va) + uv)
-    const uint32_t words[] = {
+    /* C7B0 only binds display planes for film grain. */
+    bool bind_display = bind->display || c->video.wide_addresses;
+    const struct nvdec_method methods[] = {
         METHOD(NVC9B0_SET_APPLICATION_ID, AV1_APPLICATION),
         METHOD(NVC9B0_SET_CONTROL_PARAMS, CONTROL),
         ADDRESS(NVC9B0_SET_DRV_PIC_SETUP_OFFSET, scratch + SETUP),
@@ -441,17 +443,19 @@ static int submit_picture(struct channel *c, uint64_t scratch, const struct av1_
         ADDRESS(NVC9B0_AV1_SET_PROB_TAB_READ_BUF_OFFSET, bind->cdf_read),
         ADDRESS(NVC9B0_AV1_SET_PROB_TAB_WRITE_BUF_OFFSET, bind->cdf_write),
         /* Captured method with no public C9B0 name. */
-        ADDRESS(0x4dc, scratch + FILTER_UNKNOWN),
+        { 0x4dc, scratch + FILTER_UNKNOWN, c->video.scratch_4dc ? NVDEC_ADDRESS : NVDEC_SKIP },
         PLANE_PAIR(8, bind->dest),
-        ADDRESS(NVC9B0_SET_DISPLAY_BUF_LUMA_OFFSET, display),
-        ADDRESS(NVC9B0_SET_DISPLAY_BUF_CHROMA_OFFSET, display + uv),
+        { NVC9B0_SET_DISPLAY_BUF_LUMA_OFFSET, display, bind_display ? NVDEC_ADDRESS : NVDEC_SKIP },
+        { NVC9B0_SET_DISPLAY_BUF_CHROMA_OFFSET, display + uv, bind_display ? NVDEC_ADDRESS : NVDEC_SKIP },
         METHOD(NVC9B0_EXECUTE, DRF_DEF(C9B0, _EXECUTE, _NOTIFY, _DISABLE)),
     };
 #undef PLANE_PAIR
 #undef ADDRESS
 #undef METHOD
-    _Static_assert(sizeof words <= PB_PICTURE_BYTES, "AV1 picture command slot");
-    return channel_submit_picture(c, words, sizeof words / sizeof *words, fence);
+    size_t count = sizeof methods / sizeof *methods;
+    uint32_t words[PB_PICTURE_BYTES / sizeof(uint32_t)];
+    int n = nvdec_encode(&c->video, words, sizeof words / sizeof *words, methods, count);
+    return n < 0 ? n : channel_submit_picture(c, words, n, fence);
 }
 
 #define CHECK(expr, label) do { result->step = (label); rc = (expr); if (rc) goto done; } while (0)
@@ -469,7 +473,7 @@ int av1_test(struct channel *c, const char *dir, const char *sample, const char 
     int rc;
     CHECK(channel_sysmem(c, H_SCRATCH, SCRATCH_BYTES, &scratch), "allocate AV1 scratch");
     memset(scratch.ptr, 0, SCRATCH_BYTES);
-    CHECK(load_keyframe(dir, sample, scratch.ptr, depth), "prepare AV1 keyframe");
+    CHECK(load_keyframe(dir, sample, scratch.ptr, depth, c->video.extended_setup), "prepare AV1 keyframe");
     CHECK(channel_map(c, H_SCRATCH, SCRATCH_BYTES, DMA_4KB | DMA_COHERENT, &scratch_va), "map AV1 scratch");
     CHECK(channel_surface(c, H_DEST, TEST_SURFACE_BYTES * bytes_per_sample, &dest, &dest_va), "allocate AV1 surface");
     CHECK(channel_invalidate(c), "invalidate AV1 GPU TLB");
@@ -517,7 +521,7 @@ static int decode_inter_picture(const struct av1_stream_picture *picture, void *
     if (picture->tile) {
         if (id != run->coded + 1)
             return -EINVAL;
-        const GstAV1SegmentationParams *seg = &picture->header->segmentation_params;
+        const typeof(picture->header->segmentation_params) *seg = &picture->header->segmentation_params;
         unsigned previous_segment = picture->primary_reference ?
             run->frames[picture->primary_reference - 1].segment_source : 0;
         /* Temporal updates read the primary reference's retained map and
@@ -551,6 +555,7 @@ static int decode_inter_picture(const struct av1_stream_picture *picture, void *
         }
         struct av1_picture_input input = {
             .scratch = run->scratch.ptr, .depth = run->depth, .inter = true,
+            .extended_setup = run->channel->video.extended_setup,
             .frames = run->frames, .bindings = &bind, .scratch_va = base,
         };
         memset(input.scratch + SETUP, 0, STATUS - SETUP + 256);

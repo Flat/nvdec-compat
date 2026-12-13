@@ -205,7 +205,8 @@ static int prepare_picture(struct vp9_run *run, const GstVp9FrameHdr *header, co
             desc->refFrameSignBias[i + 1] = header->ref_frame_sign_bias[i];
     }
     if (run->native_mode != VP9_NATIVE_OFF)
-        desc->reserved5 = run->depth == 8 ? run->channel->video.native_nv12 : NATIVE_16BIT_LAYOUT;
+        desc->reserved5 = run->depth == 8 ? run->channel->video.native_nv12 :
+                          run->channel->video.extended_setup ? NATIVE_16BIT_LAYOUT : 0;
 
     nvdec_vp9EntropyProbs_t *probs = (void *)(scratch + PROBS);
     unsigned skip = payload;
@@ -274,8 +275,8 @@ static int submit_picture(struct vp9_run *run, uint64_t dest, const uint64_t ref
         { NVC9B0_VP9_SET_COL_MVWRITE_BUF_OFFSET, mv_write },
         { NVC9B0_VP9_SET_FILTER_BUFFER_OFFSET, scratch + FILTER },
         /* The C2B0 capture omits both scratch bindings. */
-        { 0x4dc, channel->video.extra_scratch ? scratch + SCRATCH_4DC : 0 },
-        { NVC9B0_SET_INTRA_TOP_BUF_OFFSET, channel->video.extra_scratch ? scratch + INTRA_TOP : 0 },
+        { 0x4dc, channel->video.scratch_4dc ? scratch + SCRATCH_4DC : 0 },
+        { NVC9B0_SET_INTRA_TOP_BUF_OFFSET, channel->video.intra_top ? scratch + INTRA_TOP : 0 },
         { NVC9B0_SET_NVDEC_STATUS_OFFSET, scratch + STATUS },
         { NVC9B0_SET_PICTURE_LUMA_OFFSET3, dest },
         { NVC9B0_SET_PICTURE_CHROMA_OFFSET3, dest + uv_offset },
@@ -543,6 +544,8 @@ int vp9_test(struct channel *channel, const char *dir, const char *sample, const
     default:
         return -ENOTSUP;
     }
+    if (!channel->video.extended_setup)
+        run.surface_selector = 0;
     run.surface_bytes = TEST_SURFACE_BYTES * (depth > GST_VP9_BIT_DEPTH_8 ? 2 : 1);
     if (display)
         run.surface_bytes = (run.surface_bytes + 0xffffu) & ~0xffffu;

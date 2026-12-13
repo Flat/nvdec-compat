@@ -1,6 +1,7 @@
 #ifndef COMPAT_CHANNEL_H
 #define COMPAT_CHANNEL_H
 #include "rm_profile.h"
+#include <errno.h>
 #include <nvmisc.h>
 #include <class/clca6f.h>
 #include <classes/video/clc9b0.h>
@@ -21,6 +22,42 @@ enum {
     PB_SLOT_BYTES = 0x200,
     PB_PICTURE_BYTES = PB_SLOT_BYTES - 6 * sizeof(uint32_t), /* completion semaphore */
 };
+
+/* VP8 and AV1 use the same bindings on C7B0 and CFB0, but C7B0
+ * takes one 256-byte-unit word per address and CFB0 takes two. */
+struct nvdec_method {
+    uint32_t method;
+    uint64_t value;
+    enum { NVDEC_WORD, NVDEC_ADDRESS, NVDEC_SKIP } type;
+};
+
+static inline int nvdec_encode(const struct nvdec_config *video, uint32_t *words,
+                               size_t capacity, const struct nvdec_method *methods, size_t count)
+{
+    size_t used = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const struct nvdec_method *m = &methods[i];
+        if (m->type == NVDEC_SKIP)
+            continue;
+        bool address = m->type == NVDEC_ADDRESS;
+        bool wide = address && video->wide_addresses;
+        if (capacity - used < (wide ? 3u : 2u))
+            return -ENOSPC;
+        if (address && (m->value & 255))
+            return -EINVAL;
+        uint64_t data = address ? m->value >> 8 : m->value;
+        if (!wide && data > UINT32_MAX)
+            return -EOVERFLOW;
+        words[used++] = wide ?
+            (NVC46F_DMA_NONINCR_OPCODE_VALUE << 29) | (2u << 16) |
+            (SUBCH_NVDEC << 13) | (m->method >> 2) :
+            PB_INC(SUBCH_NVDEC, m->method, 1);
+        words[used++] = (uint32_t)data;
+        if (wide)
+            words[used++] = data >> 32;
+    }
+    return (int)used;
+}
 
 struct channel {
     const struct rm_device *rm;

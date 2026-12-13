@@ -1,4 +1,6 @@
 #include "report.h"
+#include "channel.h"
+#include <class/clc7b0.h>
 #include "rm_profile.h"
 #include "rm_channel_580.h"
 #include <assert.h>
@@ -6,6 +8,8 @@
 #include <classes/dma-copy/clc1b5.h>
 #include <class/clc1b0.h>
 #include <class/clc2b0.h>
+#include <class/clc56f.h>
+#include <class/clc361.h>
 #include <class/clc661.h>
 #include <class/clca6f.h>
 #include <class/clcfb0.h>
@@ -48,9 +52,53 @@ static void check_channel_layouts(void)
     assert(rm_channel_abi_for_branch(600) == RM_CHANNEL_UNKNOWN);
 }
 
+static void check_ampere(void)
+{
+    struct gpu_info gpu = {
+        .classes = { .numClasses = 3, .classList = {
+            AMPERE_CHANNEL_GPFIFO_A, VOLTA_USERMODE_A, NVC7B0_VIDEO_DECODER } },
+        .engines = { .engineCount = 1, .engineList = { NV2080_ENGINE_TYPE_NVDEC0 } },
+    };
+    struct rm_profile p = rm_select_profile(&gpu, 620);
+    assert(p.fifo == AMPERE_CHANNEL_GPFIFO_A && p.usermode == VOLTA_USERMODE_A);
+    assert(p.decoder == NVC7B0_VIDEO_DECODER && p.suite == RM_FULL_SUITE);
+    assert(p.video.intra_top && !p.video.scratch_4dc && !p.video.vp9_firmware_parser);
+    assert(!p.video.native_nv12 && !p.video.vp9_extension && !p.video.extended_setup);
+    assert(!p.video.wide_addresses);
+    assert(!rm_select_profile(&gpu, 575).suite);
+    for (unsigned i = 0; i < 3; ++i) {
+        NvU32 saved = gpu.classes.classList[i];
+        gpu.classes.classList[i] = 0;
+        assert(!rm_select_profile(&gpu, 620).suite);
+        gpu.classes.classList[i] = saved;
+    }
+    gpu.engines.engineCount = 0;
+    assert(!rm_select_profile(&gpu, 620).suite);
+
+    /* Issue #2 AV1 binding on our subchannel 2 (CUVID uses 4). */
+    struct nvdec_method methods[] = {
+        { NVC9B0_SET_DRV_PIC_SETUP_OFFSET, 0x1200ab000ULL, NVDEC_ADDRESS },
+        { 0x4dc, 0, NVDEC_SKIP },
+        { NVC9B0_EXECUTE, 0, NVDEC_WORD },
+    };
+    uint32_t words[5];
+    assert(nvdec_encode(&p.video, words, 4, methods, 3) == 4);
+    assert(words[0] == 0x20014101 && words[1] == 0x01200ab0);
+    assert(words[2] == 0x200140c0 && !words[3]);
+    assert(nvdec_encode(&p.video, words, 3, methods, 3) == -ENOSPC);
+    methods[0].value += 1ULL << 40;
+    assert(nvdec_encode(&p.video, words, 5, methods, 3) == -EOVERFLOW);
+    p.video.wide_addresses = true;
+    assert(nvdec_encode(&p.video, words, 5, methods, 3) == 5);
+    assert(words[0] == 0x60024101 && words[1] == 0x01200ab0 && words[2] == 1);
+    methods[0].value++;
+    assert(nvdec_encode(&p.video, words, 5, methods, 3) == -EINVAL);
+}
+
 int main(void)
 {
     check_channel_layouts();
+    check_ampere();
     struct gpu_info gpu = {
         .arch = { .architecture = NV2080_CTRL_MC_ARCH_INFO_ARCHITECTURE_GB200,
                   .implementation = NV2080_CTRL_MC_ARCH_INFO_IMPLEMENTATION_GB205 },
@@ -63,8 +111,9 @@ int main(void)
         p = rm_select_profile(&gpu, branches[i]);
         assert(p.fifo == BLACKWELL_CHANNEL_GPFIFO_B && p.usermode == HOPPER_USERMODE_A);
         assert(p.suite == RM_FULL_SUITE && p.decoder == NVCFB0_VIDEO_DECODER);
+        assert(p.video.wide_addresses && p.video.extended_setup);
         assert(p.video.native_nv12 == 9 && p.video.vp9_extension == 6);
-        assert(p.video.extra_scratch && p.video.vp9_firmware_parser);
+        assert(p.video.intra_top && p.video.scratch_4dc && p.video.vp9_firmware_parser);
     }
     /* Architecture and chip IDs are inventory only. */
     gpu.arch = (NV2080_CTRL_MC_GET_ARCH_INFO_PARAMS){0};
@@ -99,7 +148,7 @@ int main(void)
     assert(p.fifo == PASCAL_CHANNEL_GPFIFO_A && !p.usermode);
     assert(p.decoder == NVC2B0_VIDEO_DECODER);
     assert(!p.video.native_nv12 && !p.video.vp9_extension);
-    assert(!p.video.extra_scratch && !p.video.vp9_firmware_parser);
+    assert(!p.video.intra_top && !p.video.scratch_4dc && !p.video.vp9_firmware_parser);
     assert(p.suite == (RM_TEST_MPEG12 | RM_TEST_H264 | RM_TEST_HEVC | RM_TEST_VP9_8 |
                        RM_TEST_VC1 | RM_TEST_MPEG4));
     assert(!p.copy_class);

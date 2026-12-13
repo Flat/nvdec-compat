@@ -89,12 +89,9 @@ static int submit_picture(struct vp8_run *run, unsigned slot, bool key)
     for (unsigned i = 0; i < REFERENCES; ++i)
         pictures[i] = run->surface_va[key ? slot : run->reference[i]];
     pictures[VP8_CURR_FRAME_SFC] = run->surface_va[slot];
-#define WORD(method, value) PB_INC(SUBCH_NVDEC, NVC9B0_##method, 1), (uint32_t)(value)
-#define ADDRESS(method, va) \
-    ((NVC46F_DMA_NONINCR_OPCODE_VALUE << 29) | (2u << 16) | \
-     (SUBCH_NVDEC << 13) | (NVC9B0_##method >> 2)), \
-    (uint32_t)((va) / ADDRESS_UNIT), (uint32_t)((va) >> 40)
-    const uint32_t words[] = {
+#define WORD(method, data) { NVC9B0_##method, (data), NVDEC_WORD }
+#define ADDRESS(method, va) { NVC9B0_##method, (va), NVDEC_ADDRESS }
+    const struct nvdec_method methods[] = {
         WORD(SET_APPLICATION_ID, NVC9B0_SET_APPLICATION_ID_ID_VP8),
         WORD(SET_WATCHDOG_TIMER, WATCHDOG_CYCLES),
         WORD(SET_CONTROL_PARAMS, control),
@@ -116,8 +113,10 @@ static int submit_picture(struct vp8_run *run, unsigned slot, bool key)
     };
 #undef ADDRESS
 #undef WORD
-    _Static_assert(sizeof words <= PB_PICTURE_BYTES, "VP8 command slot");
-    return channel_submit_picture(run->channel, words, sizeof words / sizeof *words, fence);
+    size_t count = sizeof methods / sizeof *methods;
+    uint32_t words[PB_PICTURE_BYTES / sizeof(uint32_t)];
+    int n = nvdec_encode(&run->channel->video, words, sizeof words / sizeof *words, methods, count);
+    return n < 0 ? n : channel_submit_picture(run->channel, words, n, fence);
 }
 
 static void update_references(struct vp8_run *run, const GstVp8FrameHdr *header, unsigned slot)

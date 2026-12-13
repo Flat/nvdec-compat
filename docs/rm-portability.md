@@ -34,14 +34,10 @@ apply to the fixture sizes and features in the [coverage matrix](nvdec-codec-cov
 | Additional test coverage | Common suite | VP8, AV1 and VP9 Profile 2 | Separate test flags in [rm_profile.h](../src/rm_profile.h) |
 | Two-GOB NV12 modifier | `0x03000000004fe011` | `0x0300000000606011` | DRM GET_DEV_INFO at runtime |
 
-[rm_profile.c](../src/rm_profile.c) keeps the tested architecture, implementation,
-driver version and class pair together. It verifies the advertised classes and
-NVDEC0 before enabling submission. Unknown versions remain discovery-only.
-A newly tested driver that uses existing ABIs and classes needs only a new
-validation entry. Check the driver layouts independently before enabling it.
-The matched decoder class supplies one configuration shared by HEVC and VP9.
-The common value of their layout bytes is an observation on two GPUs.
-The meanings of the reserved bits remain unknown.
+[Profile selection](#profile-selection) checks driver ABI support separately
+from the advertised channel and decoder classes. The tables above describe
+live tests. The [Ampere profile](#ampere-rtx-3090-trace) is based on a
+third-party capture and still needs a direct hardware run.
 
 All eight codec source files use [channel_submit_picture](../src/channel.c).
 It appends one six-word NVDEC release to the command slot, publishes the
@@ -245,6 +241,7 @@ first complete row below. GPU model and chip IDs are informational.
 | FIFO | USERMODE | Decoder | Submission | Codec suite |
 | --- | --- | --- | --- | --- |
 | CA6F | C661 required | CFB0 | Token | Full |
+| C56F | C361 required | C7B0 | Token | Full, pending hardware verification |
 | C06F | None required | C2B0 | GPPut | Common |
 
 The common suite covers MPEG-2, MPEG-4 Part 2, H.264, HEVC, VC-1 and
@@ -258,6 +255,35 @@ USERMODE, decoder methods and picture descriptors against a trace before
 adding a row to `paths`. Test each independently in `tests/rm_profile.c`.
 A matching profile allows testing. Only the hardware runs listed in the
 [README](../README.md#gpu-support) count as verified.
+
+### Ampere RTX 3090 trace
+
+[Issue #2](https://github.com/elFarto/nvdec-compat/issues/2) supplied 26
+FFmpeg NVDEC captures on GA102, driver 620.70.10. The archive contains 415
+picture setups. Each submitting RM client used C56F, C361 and C7B0.
+Like CA6F, C56F uses a separate 512-byte USERD allocation, notification
+index 3 and a work submission token. Allocate C361 with a null parameter
+pointer. The initial host release uses the same method at `0x5c`.
+CUVID binds NVDEC to subchannel 4. The tester consistently binds and
+submits on subchannel 2.
+
+| Observation | RTX 3090 C7B0 | RTX 5070 CFB0 path |
+|---|---|---|
+| VP8 and AV1 addresses | One incrementing word in 256-byte units, reject addresses above 40 bits | Two non-incrementing words |
+| HEVC, VP9 and AV1 scratch | Intra-top `0x4c8` only of the two optional bindings | Intra-top and `0x4dc` |
+| HEVC `reserved6` | 0 | 9 |
+| VP9 | Application 9 at all depths. Setup bytes `0x43`, `0xeb` and `0x108` clear | Host setup uses depth selectors and extension 6. Firmware parser also available |
+| AV1 | `reserved12`, `reserved_stat` and byte `0x244` clear. Separate display planes only for grain | Retain tested extended setup and display bindings |
+
+The scratch pattern held for all 158 AV1, 145 VP9 and 12 HEVC setups.
+Fixture encoders and frame counts differ between the two archives. Compare
+method bindings and stable fields rather than assuming byte-identical streams.
+For H.264 the 3090 uses application 3, as in our direct implementation,
+while the local Blackwell CUVID capture uses application 8. Retain the
+existing direct H.264, MPEG-2, MPEG-4 and VC-1 submissions for testing.
+Capture success alone says nothing about the direct decoder's output or
+EGL import. Retest with `./build/nvdec_compat --verbose` and check for
+C56F/C7B0, token submission, per-fixture results and the DMA-BUF summary.
 
 ## Design and verification
 

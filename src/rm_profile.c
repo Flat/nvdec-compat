@@ -4,6 +4,8 @@
 #include "nvdec_classes.h"
 #include <class/clc06f.h>
 #include <classes/dma-copy/clc1b5.h>
+#include <class/clc56f.h>
+#include <class/clc361.h>
 #include <class/clc661.h>
 #include <class/clca6f.h>
 
@@ -16,8 +18,16 @@ static const struct rm_profile paths[] = {
         .suite = RM_FULL_SUITE,
         .video = {
             .native_nv12 = 9, .vp9_extension = 6,
-            .extra_scratch = true, .vp9_firmware_parser = true,
+            .intra_top = true, .scratch_4dc = true,
+            .wide_addresses = true, .extended_setup = true, .vp9_firmware_parser = true,
         },
+    },
+    {
+        /* RTX 3090, issue #2. Application 9 for all VP9 depths. */
+        .fifo = AMPERE_CHANNEL_GPFIFO_A, .usermode = VOLTA_USERMODE_A,
+        .decoder = NVC7B0_VIDEO_DECODER, .engine = NV2080_ENGINE_TYPE_NVDEC0,
+        .suite = RM_FULL_SUITE,
+        .video = { .intra_top = true },
     },
     {
         .fifo = PASCAL_CHANNEL_GPFIFO_A, .decoder = NVC2B0_VIDEO_DECODER,

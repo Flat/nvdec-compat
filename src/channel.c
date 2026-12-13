@@ -6,6 +6,7 @@
 #include <time.h>
 #include "rm_channel_580.h"
 #include <class/clc06f.h>
+#include <class/clc56f.h>
 #include <class/clb0b5sw.h>
 #include <classes/dma-copy/clc1b5.h>
 #include <class/cl0002.h>
@@ -58,6 +59,8 @@ static int submit(struct channel *c, const uint32_t *words, size_t count,
     unsigned next = (c->put + 1) % RING_ENTRIES;
     _Static_assert(offsetof(Nvc06fControl, GPPut) == offsetof(Nvca6fControl, GPPut),
                    "shared USERD put offset");
+    _Static_assert(offsetof(Nvc56fControl, GPPut) == offsetof(Nvca6fControl, GPPut),
+                   "Ampere USERD put offset");
     volatile Nvca6fControl *userd = c->userd.ptr;
     /* The suite keeps at most a setup packet and one fenced picture in flight.
      * USERD +0x88 is reserved on CA6F and reads zero on the tested channel. */
@@ -116,8 +119,7 @@ static int open_engine(struct channel *c, const struct rm_device *rm, const stru
                        bool copy)
 {
     *c = (struct channel){ .rm = rm, .profile = profile, .step = "select channel submission" };
-    if (!profile || !profile->suite ||
-        (profile->fifo != PASCAL_CHANNEL_GPFIFO_A && profile->fifo != BLACKWELL_CHANNEL_GPFIFO_B))
+    if (!profile || !profile->suite)
         return -ENOTSUP;
     c->video = profile->video;
     const bool doorbell = profile->usermode != 0;
@@ -136,7 +138,9 @@ static int open_engine(struct channel *c, const struct rm_device *rm, const stru
     if (doorbell) {
         NV_HOPPER_USERMODE_A_PARAMS usermode = { .bBar1Mapping = NV_TRUE };
         h = base + H_USERMODE;
-        CHECK(rm_alloc(rm, hSub, &h, profile->usermode, &usermode, 0), "alloc usermode");
+        /* C361 takes no allocation parameters. */
+        void *params = profile->usermode == HOPPER_USERMODE_A ? &usermode : NULL;
+        CHECK(rm_alloc(rm, hSub, &h, profile->usermode, params, 0), "alloc usermode");
         CHECK(rm_map_cpu(rm->ctl, minor, hClient, hSub, base + H_USERMODE, NVC361_NV_USERMODE__SIZE, &c->usermode), "map usermode");
     }
 
@@ -240,7 +244,7 @@ static int open_engine(struct channel *c, const struct rm_device *rm, const stru
     CHECK(rm_map_memory_dma(rm->ctl, hClient, hSub, hVA, base + H_FENCEMEM, 0, FENCE_BYTES, DMA_4KB | DMA_COHERENT, &c->fence_va), "map fence memory");
     memset(c->fence.ptr, 0, FENCE_BYTES);
 
-    if (profile->fifo == PASCAL_CHANNEL_GPFIFO_A) {
+    if (!doorbell) {
         const uint32_t release = DRF_DEF(C06F, _SEMAPHORED, _OPERATION, _RELEASE) |
                                  DRF_DEF(C06F, _SEMAPHORED, _RELEASE_SIZE, _4BYTE) |
                                  DRF_DEF(C06F, _SEMAPHORED, _RELEASE_WFI, _DIS);
@@ -249,6 +253,9 @@ static int open_engine(struct channel *c, const struct rm_device *rm, const stru
         };
         CHECK(channel_submit(c, host, sizeof host / sizeof *host), "submit Pascal host semaphore");
     } else {
+        _Static_assert(NVC56F_SEM_ADDR_LO == NVCA6F_SEM_ADDR_LO &&
+                       NVC56F_SEM_EXECUTE_OPERATION_RELEASE == NVCA6F_SEM_EXECUTE_OPERATION_RELEASE &&
+                       NVC56F_SET_OBJECT == NVCA6F_SET_OBJECT, "shared host methods");
         const uint32_t host[] = {
             PB_INC(SUBCH_HOST, NVCA6F_SEM_ADDR_LO, 5), (uint32_t)c->fence_va, c->fence_va >> 32, 1, 0, DRF_DEF(CA6F, _SEM_EXECUTE, _OPERATION, _RELEASE),
         };

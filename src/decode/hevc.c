@@ -67,8 +67,8 @@ static int submit_picture(struct hevc_run *run, unsigned fence)
         ADDR(HEVC_SET_TILE_SIZES_OFFSET, TILES),
         ADDR(HEVC_SET_FILTER_BUFFER_OFFSET, FILTER),
     };
+    const uint32_t top[] = { ADDR(SET_INTRA_TOP_BUF_OFFSET, INTRA_TOP) };
     const uint32_t extra[] = {
-        ADDR(SET_INTRA_TOP_BUF_OFFSET, INTRA_TOP),
         PB_INC(SUBCH_NVDEC, SET_AUX_OFFSET, 1), (scratch + AUX_4DC) / ADDRESS_UNIT,
     };
     const uint32_t execute[] = {
@@ -87,12 +87,16 @@ static int submit_picture(struct hevc_run *run, unsigned fence)
     };
 #undef ADDR
 #undef WORD
-    enum { MAX_BYTES = sizeof setup + sizeof extra + sizeof execute };
+    enum { MAX_BYTES = sizeof setup + sizeof top + sizeof extra + sizeof execute };
     _Static_assert(MAX_BYTES <= (unsigned)PB_PICTURE_BYTES, "HEVC command slot");
     uint32_t words[MAX_BYTES / sizeof(uint32_t)];
     size_t count = sizeof setup / sizeof *words;
     memcpy(words, setup, sizeof setup);
-    if (run->channel->video.extra_scratch) {
+    if (run->channel->video.intra_top) {
+        memcpy(words + count, top, sizeof top);
+        count += sizeof top / sizeof *top;
+    }
+    if (run->channel->video.scratch_4dc) {
         memcpy(words + count, extra, sizeof extra);
         count += sizeof extra / sizeof *words;
     }

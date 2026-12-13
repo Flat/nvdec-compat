@@ -15,7 +15,7 @@ The tester reports your hardware and driver versions. When the driver branch and
 | Blackwell | GeForce RTX 5080, RTX 5090, B200 | ❓ Untested | — |
 | Ada Lovelace | GeForce RTX 4060, RTX 4070, RTX 4090 | ❓ Untested | — |
 | Hopper | H100, H200 | ❓ Untested | — |
-| Ampere | GeForce RTX 3060, RTX 3080, RTX 3090, A100 | ❓ Untested | — |
+| Ampere | GeForce RTX 3060, RTX 3080, RTX 3090, A100 | ❓ [RTX 3090 trace](docs/rm-portability.md#ampere-rtx-3090-trace), direct test pending | — |
 | Turing | GeForce GTX 1660, RTX 2060, RTX 2080 | ❓ Untested | — |
 | Volta | TITAN V, Tesla V100 | ❓ Untested | — |
 | Pascal | **GeForce GTX 1060** | ✅ Verified | GP106 · `580.196.11` |
@@ -27,9 +27,43 @@ The tester reports your hardware and driver versions. When the driver branch and
 
 The table covers CUDA-era discrete GPUs. Verification applies to the [tested codec features](docs/nvdec-codec-coverage.md). See the [driver profiles](src/rm_profile.c) for the class checks and NVIDIA's [video support matrix](https://developer.nvidia.com/video-encode-decode-support-matrix), [current GPU list](https://developer.nvidia.com/cuda/gpus), [legacy GPU list](https://developer.nvidia.com/cuda/gpus/legacy) and [Rubin specifications](https://www.nvidia.com/en-us/data-center/vera-rubin-nvl72/) for hardware details.
 
+## Install dependencies
+
+Use the command for your distribution on x86-64 Linux with glibc. These packages cover the build and sample generation. The build requires Meson 1.3 or newer and a compiler with GNU C23 support.
+
+### Fedora
+
+```sh
+sudo dnf install git gcc meson ninja-build python3 pkgconf-pkg-config kernel-headers curl \
+    libglvnd-devel libdrm-devel sdl2-compat-devel gstreamer1-plugins-bad-free-devel
+```
+
+Fedora's `ffmpeg-free` lacks encoders used by the sample generator. Enable [RPM Fusion Free](https://rpmfusion.org/Configuration) and install `ffmpeg` with `sudo dnf install ffmpeg`. If you already have `ffmpeg-free`, follow [RPM Fusion's swap instructions](https://rpmfusion.org/Howto/Multimedia) instead.
+
+### Ubuntu and Debian
+
+On Ubuntu, enable the Universe repository if needed.
+
+```sh
+sudo apt update
+sudo apt install git build-essential meson ninja-build python3 pkg-config curl ffmpeg \
+    libegl-dev libgles-dev libdrm-dev libsdl2-dev libgstreamer-plugins-bad1.0-dev
+```
+
+### Arch Linux
+
+```sh
+sudo pacman -S --needed git base-devel meson ninja python curl ffmpeg \
+    libglvnd libdrm sdl2-compat gst-plugins-bad-libs
+```
+
+### Optional VDPAU tracing
+
+The default NVDEC tracer works without X11. To build the optional VDPAU tracer, also install `libvdpau-devel libX11-devel` on Fedora, `libvdpau-dev libx11-dev` on Ubuntu or Debian, or `libvdpau libx11` on Arch before running Meson.
+
 ## Build
 
-Run these commands from the repository root on x86-64 Linux with glibc. You'll need Git, Meson 1.3 or later, Ninja, Python 3, a GNU C23-capable compiler and `pkg-config`. Install the Linux userspace headers and development packages for EGL, OpenGL ES, libdrm, SDL2 and GStreamer codec parsers.
+Run these commands from the repository root.
 
 ```sh
 ./fetch-nvidia.sh
@@ -104,3 +138,4 @@ Use a new filename for each run. If the tracer reports `INCOMPLETE`, it still ke
 - [Compatibility options, reference frames and tracing with mpv](docs/nvdec-compat.md)
 - [Codec and feature coverage](docs/nvdec-codec-coverage.md)
 - [GPU and driver compatibility](docs/rm-portability.md)
+- [Proposed VA-API driver design and object lifetimes](docs/va-api-design.md)
