@@ -3,6 +3,8 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
+#include <string.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <sys/stat.h>
@@ -23,13 +25,47 @@ struct image_format {
     unsigned bytes_per_luma, planes, chroma_height;
 };
 
-static int open_render_node(const nv_pci_info_t *pci)
+static bool denied(int rc)
+{
+    return rc == -EACCES || rc == -EPERM;
+}
+
+static int open_node(const char *path, bool preflight)
+{
+    int fd = open(path, O_RDWR | O_CLOEXEC);
+    int rc = fd < 0 ? -errno : fd;
+    if (!preflight)
+        return rc;
+    if (fd >= 0) {
+        printf("  DRM open %s PASS (read/write)\n", path);
+        return fd;
+    }
+
+    printf("  DRM open %s (read/write) %s\n", path, strerror(-rc));
+    if (denied(rc)) {
+        struct stat st;
+        if (!stat(path, &st)) {
+            struct group *group = getgrgid(st.st_gid);
+            printf("    mode=%04o group=%s gid=%ju\n", (unsigned)(st.st_mode & 0777),
+                   group ? group->gr_name : "unknown", (uintmax_t)st.st_gid);
+        }
+        printf("    Check group membership and session ACLs with `id` and `getfacl %s`.\n", path);
+        puts("    Check container or sandbox device restrictions if permissions look correct.");
+    }
+    return rc;
+}
+
+static int open_render_node(const nv_pci_info_t *pci, bool preflight)
 {
     drmDevicePtr devices[NV_MAX_DEVICES];
     int count = drmGetDevices2(0, devices, NV_MAX_DEVICES);
-    if (count < 0)
+    if (count < 0) {
+        if (preflight)
+            printf("  DRM enumeration failed (%s)\n", strerror(-count));
         return count;
+    }
     int fd = -ENODEV;
+    bool matched = false;
     for (int i = 0; i < count; ++i) {
         drmDevicePtr dev = devices[i];
         if (dev->bustype != DRM_BUS_PCI || !(dev->available_nodes & (1u << DRM_NODE_RENDER)))
@@ -37,12 +73,13 @@ static int open_render_node(const nv_pci_info_t *pci)
         drmPciBusInfoPtr bus = dev->businfo.pci;
         if (bus->domain == pci->domain && bus->bus == pci->bus &&
             bus->dev == pci->slot && bus->func == pci->function) {
-            fd = open(dev->nodes[DRM_NODE_RENDER], O_RDWR | O_CLOEXEC);
-            if (fd < 0)
-                fd = -errno;
+            matched = true;
+            fd = open_node(dev->nodes[DRM_NODE_RENDER], preflight);
             break;
         }
     }
+    if (preflight && !matched)
+        puts("  No matching DRM render node. Check nvidia_drm modesetting and /dev/dri visibility.");
     drmFreeDevices(devices, count);
     return fd;
 }
@@ -112,18 +149,22 @@ int dmabuf_export_kms(const struct rm_device *rm, int drm, NvHandle handle,
     return rc;
 }
 
-int dmabuf_open_device(const struct rm_device *rm, uint64_t *modifier)
+static int open_device(const struct rm_device *rm, uint64_t *modifier, bool preflight)
 {
-    int drm = open_render_node(&rm->card.pci_info);
+    int drm = open_render_node(&rm->card.pci_info, preflight);
     if (drm < 0)
         return drm;
     struct drm_nvidia_get_dev_info_params info = {0};
     int rc = 0;
-    if (drmIoctl(drm, DRM_IOCTL_NVIDIA_GET_DEV_INFO, &info))
+    if (drmIoctl(drm, DRM_IOCTL_NVIDIA_GET_DEV_INFO, &info)) {
         rc = -errno;
-    else if (info.gpu_id != rm->card.gpu_id)
-        rc = -ENODEV;
-    else if (!info.supports_alloc) {
+        if (preflight)
+            printf("  DRM NVIDIA_GET_DEV_INFO failed (%s)\n", strerror(-rc));
+    } else if (info.gpu_id != rm->card.gpu_id) {
+        if (preflight)
+            puts("  DRM NVIDIA_GET_DEV_INFO returned a different GPU ID");
+        rc = -EXDEV;
+    } else if (!info.supports_alloc) {
         printf("  DRM GET_DEV_INFO supports_alloc=0 (check nvidia_drm modeset)\n");
         rc = -ENOTSUP;
     }
@@ -134,6 +175,31 @@ int dmabuf_open_device(const struct rm_device *rm, uint64_t *modifier)
     *modifier = DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(0, info.sector_layout,
         info.page_kind_generation, info.generic_page_kind, 1);
     return drm;
+}
+
+int dmabuf_open_device(const struct rm_device *rm, uint64_t *modifier)
+{
+    return open_device(rm, modifier, false);
+}
+
+struct test_result dmabuf_preflight(void *context)
+{
+    const struct drm_preflight *check = context;
+    uint64_t modifier;
+    int fd = open_device(check->rm, &modifier, true);
+    bool peer = fd >= 0 && check->peer;
+    if (peer) {
+        close(fd);
+        fd = open_node(check->peer, true);
+    }
+    if (fd >= 0) {
+        close(fd);
+        return (struct test_result){ .status = TEST_PASS };
+    }
+    /* A missing explicitly requested peer is an invalid interop target. */
+    bool skip = denied(fd) || (!peer && (fd == -ENOENT || fd == -ENODEV || fd == -ENOTSUP));
+    printf("  DRM preflight %s (%s)\n", skip ? "SKIP" : "FAIL", rm_error(fd));
+    return (struct test_result){ .status = skip ? TEST_SKIP : TEST_FAIL };
 }
 
 int dmabuf_alloc_vram(const struct rm_device *rm, NvHandle handle, size_t size)
@@ -228,7 +294,7 @@ struct test_result dmabuf_tests(void *context)
     uint64_t modifier;
     int drm = dmabuf_open_device(rm, &modifier);
     if (drm < 0) {
-        bool skip = drm == -ENODEV || drm == -ENOTSUP || drm == -EACCES || drm == -ENOENT;
+        bool skip = drm == -ENODEV || drm == -ENOTSUP || denied(drm) || drm == -ENOENT;
         printf("  DMA-BUF %s (%s)\n", skip ? "SKIP" : "FAIL", rm_error(drm));
         result.status = skip ? TEST_SKIP : TEST_FAIL;
         return result;

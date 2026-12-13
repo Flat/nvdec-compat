@@ -77,6 +77,19 @@ printf '\\n  picture setup va=0x1 bytes=0 unavailable\\n  picture setup va=0x2 b
             self.assertIn(b"+cuda", archive.extractfile("004/client.log").read())
             self.assertNotIn("reference.nv12", summary)
 
+    def test_render_node_denied_keeps_nvdec_capture(self):
+        self.program("nvdec_compat", f"""echo "{GPU1}"
+echo "  DRM open /dev/dri/renderD128 (read/write) Permission denied"
+echo "  DRM preflight SKIP (Permission denied)"
+echo "Overall UNTESTED  GPUs=1 failures=0" """)
+        (self.root / "av1.ivf").touch()
+        result = self.launch("--samples", ".")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with tarfile.open(self.archive) as archive:
+            self.assertIn(b"Permission denied", archive.extractfile("report.txt").read())
+            self.assertIn(b"captures=1 passed=1 incomplete=0", archive.extractfile("capture.txt").read())
+            self.assertIn(b"picture setup", archive.extractfile("001/nvdec.log").read())
+
     def test_headless_clients_without_vdpau(self):
         for name in ("mpeg1-ipb.ts", "vp8.ivf", "av1.ivf", "mpeg2.ts", "a.hevc"):
             (self.root / name).touch()

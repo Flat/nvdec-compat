@@ -88,6 +88,30 @@ On a multi-GPU system, add `--minor 1` to test only `/dev/nvidia1`, for example.
 
 The report records the Git revisions used to build the tester and both NVIDIA header repositories. Add `--verbose` for full class and engine lists, pixel comparison statistics and surface modifiers. Each decoder test runs in a separate process with a 30-second timeout. Increase it with `--timeout 60` on slower machines.
 
+### Headless and SSH sessions
+
+The tests use offscreen EGL. No display server is required. Before decoding,
+the tester opens the matching DRM render node for reading and writing and
+checks NVIDIA DRM allocation support. If access is denied, the report shows
+the device path, group and mode when available. Decode and DMA-BUF checks
+are skipped for that GPU. You can still [capture NVDEC traces](#capture-a-trace-and-report-a-problem)
+if the NVIDIA driver and FFmpeg can access the GPU.
+
+Check permissions in the session that runs the tester. Substitute the path
+from the report if it differs.
+
+```sh
+id
+ls -l /dev/dri/renderD128
+getfacl /dev/dri/renderD128
+```
+
+A graphical login can have a session ACL that an SSH login lacks. If the
+node grants access to the `render` group, ask your administrator about
+joining it and start a fresh login session after any membership change.
+If file permissions already allow access, check container or sandbox device
+restrictions.
+
 ### Reading the summary
 
 ```text

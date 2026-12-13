@@ -409,12 +409,26 @@ static int run_report(const struct report_options *options)
                     { "VP9 10-bit moving", "vp9-inter-10bit.ivf", "vp9-inter-10bit.p010", NULL, 10, true, VP9_INTER, NULL },
                     { "VP9 12-bit moving", "vp9-inter-12bit.ivf", "vp9-inter-12bit.p012", NULL, 12, true, VP9_INTER, NULL },
                 };
+                struct drm_preflight check = { &rm, options->peer };
+                struct test_result drm = run_isolated("DRM preflight", options->timeout,
+                                                      dmabuf_preflight, &check);
+                bool ready = drm.status == TEST_PASS;
+                errors += drm.status == TEST_FAIL;
+                if (ready)
+                    puts("\n  Decode");
+                else {
+                    puts("  Decode and EGL SKIP (DRM preflight). NVDEC trace capture can still run.");
+                    dma.status = TEST_SKIP;
+                }
                 unsigned outside_profile = 0;
-                puts("\n  Decode");
                 for (size_t j = 0; j < sizeof cases / sizeof *cases; ++j) {
                     const struct codec_case *test = &cases[j];
                     if (options->peer && test->coverage != MPEG2_INTER)
                         continue;
+                    if (!ready) {
+                        ++decode.skipped;
+                        continue;
+                    }
                     if (!(profile.suite & required_suite(test))) {
                         ++outside_profile;
                         ++decode.skipped;
@@ -437,9 +451,11 @@ static int run_report(const struct report_options *options)
                     }
                 }
                 if (!options->peer) {
-                    putchar('\n');
                     ran_dma = true;
-                    dma = run_isolated("DMA-BUF", options->timeout, dmabuf_tests, &rm);
+                    if (ready) {
+                        putchar('\n');
+                        dma = run_isolated("DMA-BUF", options->timeout, dmabuf_tests, &rm);
+                    }
                 }
             }
         }
