@@ -1,10 +1,17 @@
 /* Print Linux RM wire sizes using one NVIDIA source checkout at a time. */
 #include "report.h"
 #include <stdio.h>
+#if __has_include(<alloc/alloc_channel.h>)
 #include <alloc/alloc_channel.h>
+#else
+/* R515 and R520 keep the channel definition in nvos.h. */
+typedef NV_CHANNELGPFIFO_ALLOCATION_PARAMETERS NV_CHANNEL_ALLOC_PARAMS;
+#endif
 #include <class/cl0080.h>
 #include <class/clc06f.h>
+#if __has_include(<class/clca6f.h>)
 #include <class/clca6f.h>
+#endif
 #include <ctrl/ctrl0000/ctrl0000gpu.h>
 #include <ctrl/ctrl0000/ctrl0000unix.h>
 #include <class/cl0070.h>
@@ -46,6 +53,8 @@ int main(void)
     SIZE(nv_ioctl_nvos02_parameters_with_fd);
     SIZE(nv_ioctl_nvos33_parameters_with_fd);
     SIZE(NVOS46_PARAMETERS);
+    FIELD(NVOS46_PARAMETERS, dmaOffset);
+    FIELD(NVOS46_PARAMETERS, status);
     SIZE(NV_MEMORY_VIRTUAL_ALLOCATION_PARAMS);
     SIZE(NV_MEMORY_ALLOCATION_PARAMS);
     FIELD(NV_MEMORY_ALLOCATION_PARAMS, size);
@@ -63,7 +72,9 @@ int main(void)
     SIZE(NV_BSP_ALLOCATION_PARAMETERS);
 #endif
     FIELD(Nvc06fControl, GPPut);
+#if __has_include(<class/clca6f.h>)
     FIELD(Nvca6fControl, GPPut);
+#endif
     SIZE(NV0000_CTRL_OS_UNIX_EXPORT_OBJECT_TO_FD_PARAMS);
     SIZE(NV0000_CTRL_OS_UNIX_IMPORT_OBJECT_FROM_FD_PARAMS);
     SIZE(nv_ioctl_export_to_dma_buf_fd_t);

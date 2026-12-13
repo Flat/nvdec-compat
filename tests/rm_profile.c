@@ -43,6 +43,8 @@ static void check_channel_layouts(void)
     }
     assert(rm_channel_uses_580(610, 0x170));
     assert(!rm_channel_uses_580(595, 0x178));
+    /* R575 shares R580's channel layout but requires a 56-byte DMA map. */
+    assert(rm_channel_abi_for_branch(575) == RM_CHANNEL_UNKNOWN);
     assert(rm_channel_abi_for_branch(600) == RM_CHANNEL_UNKNOWN);
 }
 

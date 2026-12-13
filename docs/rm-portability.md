@@ -165,6 +165,35 @@ is already present in 595.44.02. Keep this decision independent of channel
 allocation. These checks establish header compatibility. Live test results
 are recorded separately in the [README](../README.md#gpu-support).
 
+### Why direct submission starts at R580
+
+The ABI probe also covered all 168 local release tags from 515.43.04
+through 575.64.05. Each uses a 56-byte [NVOS46_PARAMETERS](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/575.64.05/src/common/sdk/nvidia/inc/nvos.h#L2133-L2147)
+for `NV_ESC_RM_MAP_MEMORY_DMA` (0x57). All 168 handlers check the exact
+request size and [reject mismatches](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/575.64.05/src/nvidia/arch/nvalloc/unix/src/escape.c#L619-L631).
+[580.65.06](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/580.65.06/src/common/sdk/nvidia/inc/nvos.h#L2167-L2183)
+added `flags2` and `kindOverride`. This moved `dmaOffset` from 0x28 to
+0x30 and `status` from 0x30 to 0x38. [rm_map_memory_dma](../src/rm.c)
+sends the 64-byte request even for the channel error notifier, before
+decoding starts. The tracer also assumes the newer output offsets.
+
+| Branches | DMA map bytes | Channel bytes | Memory allocation bytes | DRM GET_DEV_INFO bytes |
+|---|---:|---:|---:|---:|
+| R515, R520, R525, R530 | 56 | 0x130 | 120 | 20 |
+| R535 | 56 | 0x130 or 0x168 | 120 | 20 |
+| R545 | 56 | 0x168 | 128 | 28 or 32 |
+| R550, R555, R560, R565 | 56 | 0x168 | 128 | 32 |
+| R570 | 56 | 0x170 | 128 | 32 |
+| R575 | 56 | 0x170 | 128 | 36 |
+| R580 | 64 | 0x170 | 128 | 36 |
+
+R575 is the closest candidate for a backport. Besides DMA mapping,
+the probe found a smaller class-list V2 control (404 versus 804 bytes).
+[report.c](../src/report.c) already retries the legacy class-list query.
+Verify that fallback on hardware before enabling the branch. R570 also
+predates the inserted `mig_device` field in DRM GET_DEV_INFO, which shifts
+the fields used to construct DMA-BUF modifiers.
+
 ## Hardware evidence from R580 VDPAU
 
 I inspected libvdpau_nvidia.so.580.196.11 extracted from NVIDIA's
@@ -259,7 +288,7 @@ without changing the active NVIDIA checkout as follows.
 
 ```sh
 mkdir -p build/abi
-for tag in 580.196.11 590.48.01 595.44.02 595.112.13 610.43.02 615.78.08 620.85.02; do
+for tag in 575.64.05 580.65.06 580.196.11 590.48.01 595.44.02 595.112.13 610.43.02 615.78.08 620.85.02; do
     dir=build/abi/$tag
     mkdir -p "$dir"
     git -C open-gpu-kernel-modules rev-parse --verify --quiet "refs/tags/$tag" >/dev/null ||
@@ -272,6 +301,7 @@ for tag in 580.196.11 590.48.01 595.44.02 595.112.13 610.43.02 615.78.08 620.85.
     meson compile -C "$dir-build" rm-abi
     "$dir-build/rm-abi" > "$dir.txt"
 done
+diff -u build/abi/575.64.05.txt build/abi/580.65.06.txt
 diff -u build/abi/590.48.01.txt build/abi/595.44.02.txt
 diff -u build/abi/595.112.13.txt build/abi/610.43.02.txt
 ```
