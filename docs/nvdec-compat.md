@@ -192,6 +192,15 @@ This is a render-time snapshot. GPU-only mappings, unfamiliar channel or packet 
 
 ## What the suite exercises
 
+AV1 uses native EGL import for all keyframes and display events, including
+retained pictures. The renderer samples the original NV12 or P010 VRAM
+allocation and a linear dav1d reference. It compares the rendered 8-bit RGB
+values, so zero differing pixels does not establish bit-exact P010 samples.
+Film-grain fixtures repeat the comparison with the clean prediction surface
+and a second dav1d reference decoded without grain. The verbose report lists
+those frames, imports and differences separately. These checks require DRM
+render-node access even when running headless.
+
 | Case | Verification |
 | --- | --- |
 | MPEG-2 I/P and I/P/B | Two 36-frame moving 640×360 transport streams. Each case opens a clean channel, verifies host and NVDEC semaphores and compares every display frame through native NV12 EGL. The FFmpeg software comparison allows a peak RGB channel delta of 9 for reconstruction and rounding differences. VDPAU requires zero differing pixels. |
@@ -200,7 +209,7 @@ This is a render-time snapshot. GPU-only mappings, unfamiliar channel or packet 
 | HEVC I/P | A 12-frame progressive 640×360 Main Annex B stream. The direct path follows the short-term reference picture set and shares its NV12 VRAM with native EGL. All 12 displayed frames match VDPAU on GP106 and GB205. [HEVC decode and EGL notes](hevc-nvdec.md) |
 | VC-1 I/P | A 12-frame progressive 320×240 Advanced Profile stream with coded P and skipped pictures. The original NV12 VRAM surfaces are imported natively into EGL and all 12 rendered frames match VDPAU on GP106 and GB205. [VC-1 fixture and decode notes](vc1-nvdec.md) |
 | VP8 key/inter | A 12-frame moving 640×360 version 0 IVF stream. NVDEC retains GOLDEN, ALTREF and LAST as VRAM surface slots. Every frame is sampled from the original NV12 allocation through native EGL and compared against libvpx. [VP8 decode and EGL notes](vp8-nvdec.md) |
-| AV1 keyframes | One 8-bit NV12 and two 10-bit P010 640×360 keyframes decoded via RM. The app generates the picture setup from each stream, loads the selected NVDEC default entropy table and requires an exact match to dav1d. |
+| AV1 keyframes | One 8-bit NV12 and two 10-bit P010 640×360 keyframes decoded via RM. The app generates the picture setup from each stream, loads the selected NVDEC default entropy table and requires an exact rendered RGB match to dav1d. |
 | AV1 moving 8-bit and 10-bit | Both streams decode through RM and compare each displayed NV12 or P010 frame with dav1d. Each has 26 coded pictures and 24 display events, including six displayed from retained reconstructions. |
 | AV1 segmentation | An 8-bit moving IVF generated with libaom variance AQ. The suite requires a segmentation-map write and a displayed reuse of a reference map, and compares every displayed NV12 frame with dav1d. |
 | AV1 temporal segmentation | An 8-bit moving IVF that displays two temporal updates. The suite requires a displayed update that reads a map written by an earlier temporal update, and compares all 20 displayed NV12 frames with dav1d. |

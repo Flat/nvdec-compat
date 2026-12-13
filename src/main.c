@@ -83,8 +83,8 @@ static struct test_result run_codec(void *context)
     bool vp8 = test->coverage == VP8_INTER;
     bool mpeg4 = test->coverage == MPEG4_INTER || test->coverage == MPEG4_B;
     bool mpeg2 = test->coverage == MPEG2_INTER;
-    bool direct_display = h264 || hevc || vc1 || vp8 || mpeg4 || mpeg2;
-    bool av1 = !vp9 && !direct_display;
+    bool av1 = !vp9 && !(h264 || hevc || vc1 || vp8 || mpeg4 || mpeg2);
+    bool direct_display = !vp9;
     const char *reference = vdpau && test->vdpau_ref ? test->vdpau_ref : test->software_ref;
     bool explicit_display = vp9_display;
     if (vp9 && (!profile->video.vp9_firmware_parser ||
@@ -241,9 +241,9 @@ static struct test_result run_codec(void *context)
             printf(" upscaled-frames=%u upscaled-inter-frames=%u",
                    result.displayed_superres_frames, result.displayed_superres_inter_frames);
         if (test->grain_free_ref)
-            printf(" grain-frames=%u grain-show-existing=%u grain-overlap=%u grain-free-diff=%" PRIu64,
+            printf(" grain-frames=%u grain-show-existing=%u grain-overlap=%u grain-free-frames=%u grain-free-imports=%u grain-free-diff-pixels=%" PRIu64,
                    result.displayed_grain_frames, result.displayed_grain_existing,
-                   result.displayed_grain_overlap, result.clean_different);
+                   result.displayed_grain_overlap, result.clean_frames, result.clean_imports, result.clean_different);
         if (firmware_parser) {
             const char *header = native_mode == VP9_NATIVE_ZERO ? "zero" :
                                  native_mode == VP9_NATIVE_OMIT ? "omit" : "full";

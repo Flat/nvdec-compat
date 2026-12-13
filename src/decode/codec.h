@@ -13,6 +13,7 @@ struct decode_result {
     unsigned displayed_restored_frames, displayed_restored_inter_frames;
     unsigned displayed_superres_frames, displayed_superres_inter_frames;
     unsigned displayed_grain_frames, displayed_grain_existing, displayed_grain_overlap;
+    unsigned clean_frames, clean_imports;
     uint64_t clean_different;
     unsigned vp9_inter, vp9_adapted, vp9_loaded_adapted, vp9_existing;
     unsigned vp9_superframes, vp9_hidden, vp9_existing_hidden;
@@ -27,8 +28,6 @@ struct decode_result {
 };
 
 FILE *fixture_open(const char *dir, const char *name);
-int compare_tiled_420(FILE *reference, const void *surface, unsigned bytes_per_sample,
-                      struct decode_result *result);
 int compare_tiled_420_4row_gob(FILE *reference, const void *surface, unsigned bytes_per_sample,
                               struct decode_result *result);
 int mpeg2_test(struct channel *c, const char *dir, const char *sample, const char *reference,

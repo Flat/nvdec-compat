@@ -1,4 +1,6 @@
 #include "codec.h"
+#include "dmabuf.h"
+#include "dmabuf_display.h"
 #include "av1_stream.h"
 #include "av1_grain.h"
 #include <classes/video/nvdec_drv.h>
@@ -36,8 +38,7 @@ static int read_fixture(const char *dir, const char *name, void *data, size_t by
 }
 
 struct av1_reconstruction {
-    rm_mapping surface, display;
-    bool grain_overlap;
+    bool grain, grain_overlap;
     uint64_t va;
     unsigned order_hint, segment_source, coded_mi_cols;
     unsigned ref_hints[7];
@@ -460,6 +461,28 @@ static int submit_picture(struct channel *c, uint64_t scratch, const struct av1_
 
 #define CHECK(expr, label) do { result->step = (label); rc = (expr); if (rc) goto done; } while (0)
 
+/* Keep the decoded planes in exportable VRAM. Round the allocation, not
+ * the pitch or UV offset, to the same boundary as the VP9 EGL path. */
+static size_t surface_size(unsigned depth)
+{
+    return (TEST_SURFACE_BYTES * (depth == 10 ? 2 : 1) + 0xffffu) & ~0xffffu;
+}
+
+static int allocate_surface(struct channel *c, unsigned index, unsigned depth, uint64_t *va)
+{
+    size_t bytes = surface_size(depth);
+    NvHandle handle = H_DEST + index;
+    int rc = dmabuf_alloc_vram(c->rm, handle, bytes);
+    return rc ? rc : channel_map(c, handle, bytes, DMA_DEFER_TLB | DMA_4KB, va);
+}
+
+static int open_display(struct dmabuf_display **out, struct channel *c, unsigned depth,
+                        unsigned count, struct decode_result *result)
+{
+    return dmabuf_display_open(out, c, TEST_WIDTH, TEST_HEIGHT, TEST_UV_OFFSET * (depth == 10 ? 2 : 1),
+                               depth, count, surface_size(depth), &result->display_native_modifier, true, false);
+}
+
 int av1_test(struct channel *c, const char *dir, const char *sample, const char *reference,
              unsigned depth, struct decode_result *result)
 {
@@ -468,14 +491,16 @@ int av1_test(struct channel *c, const char *dir, const char *sample, const char 
     FILE *expected = fixture_open(dir, reference);
     if (!expected)
         return -errno;
-    rm_mapping scratch = {0}, dest = {0};
+    rm_mapping scratch = {0};
+    struct dmabuf_display *display = NULL;
     uint64_t scratch_va, dest_va;
     int rc;
     CHECK(channel_sysmem(c, H_SCRATCH, SCRATCH_BYTES, &scratch), "allocate AV1 scratch");
     memset(scratch.ptr, 0, SCRATCH_BYTES);
     CHECK(load_keyframe(dir, sample, scratch.ptr, depth, c->video.extended_setup), "prepare AV1 keyframe");
     CHECK(channel_map(c, H_SCRATCH, SCRATCH_BYTES, DMA_4KB | DMA_COHERENT, &scratch_va), "map AV1 scratch");
-    CHECK(channel_surface(c, H_DEST, TEST_SURFACE_BYTES * bytes_per_sample, &dest, &dest_va), "allocate AV1 surface");
+    CHECK(open_display(&display, c, depth, 1, result), "open AV1 EGL renderer");
+    CHECK(allocate_surface(c, 0, depth, &dest_va), "allocate AV1 surface");
     CHECK(channel_invalidate(c), "invalidate AV1 GPU TLB");
     struct av1_bindings bind = {
         .dest = dest_va, .segment_read = scratch_va + COLOC, .segment_write = scratch_va + SEGMENT_WRITE,
@@ -485,14 +510,15 @@ int av1_test(struct channel *c, const char *dir, const char *sample, const char 
     for (unsigned i = 0; i < 7; ++i)
         bind.refs[i] = dest_va;
     CHECK(submit_picture(c, scratch_va, &bind, bytes_per_sample, 1), "submit/wait AV1 keyframe");
-    CHECK(compare_tiled_420(expected, dest.ptr, bytes_per_sample, result), "compare AV1 keyframe");
+    rc = dmabuf_display_compare(display, 0, H_DEST, expected, result);
+    if (rc)
+        goto done;
     CHECK(fgetc(expected) != EOF || ferror(expected) ? -EIO : 0, "check reference frame count");
 done:
     fclose(expected);
     if (scratch.base)
         munmap(scratch.base, scratch.maplen);
-    if (dest.base)
-        munmap(dest.base, dest.maplen);
+    dmabuf_display_close(display);
     return rc;
 }
 
@@ -502,6 +528,7 @@ struct av1_inter_run {
     uint64_t scratch_va;
     struct av1_reconstruction frames[MAX_RECONSTRUCTIONS];
     FILE *expected, *expected_clean;
+    struct dmabuf_display *display;
     struct decode_result clean;
     struct decode_result *result;
     unsigned depth, coded;
@@ -543,10 +570,10 @@ static int decode_inter_picture(const struct av1_stream_picture *picture, void *
             .cdf_write = av1_aux(base, id, AUX_CDF),
         };
         if (picture->header->film_grain_params.apply_grain) {
+            frame->grain = true;
             frame->grain_overlap = picture->header->film_grain_params.overlap_flag;
             result->step = "allocate AV1 film grain display surface";
-            rc = channel_surface(run->channel, H_DEST + MAX_RECONSTRUCTIONS + id - 1,
-                                 TEST_SURFACE_BYTES * bytes_per_sample, &frame->display, &bind.display);
+            rc = allocate_surface(run->channel, MAX_RECONSTRUCTIONS + id - 1, run->depth, &bind.display);
             if (rc)
                 return rc;
             rc = channel_invalidate(run->channel);
@@ -575,9 +602,10 @@ static int decode_inter_picture(const struct av1_stream_picture *picture, void *
     if (picture->display) {
         if (id > run->coded || picture->display != result->frames + 1)
             return -EINVAL;
-        result->step = "compare displayed AV1 picture";
-        const void *display = frame->display.ptr ? frame->display.ptr : frame->surface.ptr;
-        rc = compare_tiled_420(run->expected, display, bytes_per_sample, result);
+        /* Cache EGL images by reconstruction, including show_existing_frame.
+         * Grain outputs occupy a disjoint range from the prediction surfaces. */
+        unsigned index = id - 1 + (frame->grain ? MAX_RECONSTRUCTIONS : 0);
+        rc = dmabuf_display_compare(run->display, index, H_DEST + index, run->expected, result);
         if (!rc) {
             result->displayed_segment_map_reuses += frame->segment_source && frame->segment_source != id;
             result->displayed_temporal_updates += frame->temporal_segment_update;
@@ -586,13 +614,18 @@ static int decode_inter_picture(const struct av1_stream_picture *picture, void *
             result->displayed_restored_inter_frames += frame->loop_restoration && !frame->intra;
             result->displayed_superres_frames += frame->superres;
             result->displayed_superres_inter_frames += frame->superres && !frame->intra;
-            result->displayed_grain_frames += frame->display.ptr != NULL;
-            result->displayed_grain_existing += frame->display.ptr && !picture->tile;
+            result->displayed_grain_frames += frame->grain;
+            result->displayed_grain_existing += frame->grain && !picture->tile;
             result->displayed_grain_overlap += frame->grain_overlap;
         }
         if (!rc && run->expected_clean) {
             result->step = "compare grain-free AV1 reconstruction";
-            rc = compare_tiled_420(run->expected_clean, frame->surface.ptr, bytes_per_sample, &run->clean);
+            rc = dmabuf_display_compare(run->display, id - 1, H_DEST + id - 1,
+                                        run->expected_clean, &run->clean);
+            if (rc)
+                result->step = run->clean.step;
+            result->clean_frames = run->clean.frames;
+            result->clean_imports = run->clean.display_imports;
             result->clean_different = run->clean.different;
         }
     }
@@ -622,11 +655,11 @@ int av1_test_inter(struct channel *c, const char *dir, const char *sample, const
           "prepare AV1 CDF seed");
     CHECK(channel_map(c, H_SCRATCH, AV1_AUX_END, DMA_4KB | DMA_COHERENT, &run.scratch_va),
           "map AV1 scratch/state");
+    CHECK(open_display(&run.display, c, depth, 2 * MAX_RECONSTRUCTIONS, result), "open AV1 EGL renderer");
     /* Keep every reconstruction and its auxiliary state for these short fixtures.
      * Slot refreshes and show_existing_frame can refer to older surfaces. */
     for (unsigned i = 0; i < MAX_RECONSTRUCTIONS; ++i)
-        CHECK(channel_surface(c, H_DEST + i, TEST_SURFACE_BYTES * (depth == 10 ? 2 : 1),
-                              &run.frames[i].surface, &run.frames[i].va), "allocate AV1 reconstruction");
+        CHECK(allocate_surface(c, i, depth, &run.frames[i].va), "allocate AV1 reconstruction");
     CHECK(channel_invalidate(c), "invalidate AV1 GPU TLB");
     rc = av1_read_ivf(input, decode_inter_picture, &run);
     if (rc)
@@ -643,12 +676,7 @@ done:
     fclose(run.expected);
     if (run.expected_clean)
         fclose(run.expected_clean);
-    for (unsigned i = 0; i < MAX_RECONSTRUCTIONS; ++i) {
-        if (run.frames[i].surface.base)
-            munmap(run.frames[i].surface.base, run.frames[i].surface.maplen);
-        if (run.frames[i].display.base)
-            munmap(run.frames[i].display.base, run.frames[i].display.maplen);
-    }
+    dmabuf_display_close(run.display);
     if (run.scratch.base)
         munmap(run.scratch.base, run.scratch.maplen);
     return rc;

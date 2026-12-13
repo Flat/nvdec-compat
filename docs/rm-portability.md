@@ -241,7 +241,7 @@ first complete row below. GPU model and chip IDs are informational.
 | FIFO | USERMODE | Decoder | Submission | Codec suite |
 | --- | --- | --- | --- | --- |
 | CA6F | C661 required | CFB0 | Token | Full |
-| C56F | C361 required | C7B0 | Token | Full, pending hardware verification |
+| C56F | C361 required | C7B0 | Token | Full, AV1 EGL retest pending |
 | C06F | None required | C2B0 | GPPut | Common |
 
 The common suite covers MPEG-2, MPEG-4 Part 2, H.264, HEVC, VC-1 and
@@ -284,6 +284,31 @@ existing direct H.264, MPEG-2, MPEG-4 and VC-1 submissions for testing.
 Capture success alone says nothing about the direct decoder's output or
 EGL import. Retest with `./build/nvdec_compat --verbose` and check for
 C56F/C7B0, token submission, per-fixture results and the DMA-BUF summary.
+
+### RTX 3090 direct retest and AV1 readback
+
+The [516efa4 retest](https://github.com/elFarto/nvdec-compat/issues/2#issuecomment-7681884195)
+passed all 15 non-AV1 fixtures (293 displayed frames), including native
+VP9 at all three depths, and the synthetic DMA-BUF checks. All 11 AV1
+fixtures completed submission but failed the CPU comparison.
+
+The old AV1 checker read NV12 luma as 8-byte strips over eight rows and
+chroma as 16-byte strips over eight rows. To reproduce the failure, pack
+the 640×360 dav1d `av1-key.nv12` planes into zero-filled two-GOB-high
+blocks using the four-row order in [codec.c](../src/decode/codec.c).
+Within each 64×8 GOB the byte offset for local coordinates x and y is
+`(x / 32) * 256 + (y / 4) * 128 + ((x / 16) % 2) * 64 + (y % 4) * 16 + x % 16`
+using integer division. Read it back using the old offset
+`(x / strip) * 8 * strip + y * strip + x % strip`. This produces 44,473
+luma and 20,658 chroma differences, exactly the reported 65,131 bytes
+with maximum delta 241. This simulation supports a layout mismatch.
+The trace contains no decoded VRAM dump.
+
+The [new checker](../src/decode/av1.c) imports the original VRAM through
+EGL using the runtime modifier. Direct AV1 on the RTX 3090 still needs a
+retest. Check the temporal segmentation fixture separately. The reporter's
+encoder produced one displayed temporal update and no chained update,
+so the chain coverage check can fail even with zero pixel differences.
 
 ## Design and verification
 
