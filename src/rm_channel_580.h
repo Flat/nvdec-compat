@@ -26,11 +26,29 @@ _Static_assert(sizeof(NV_CHANNEL_ALLOC_PARAMS) == 0x178 &&
                offsetof(NV_CHANNEL_ALLOC_PARAMS, userdOffset) == 0x48 &&
                offsetof(NV_CHANNEL_ALLOC_PARAMS, engineType) == 0x88, "current channel ABI");
 
+/* Tag 610.43.02 introduced hHandleVASpace. Keep unexamined branches
+ * inventory-only even when the FIFO and decoder classes match. */
+enum rm_channel_abi { RM_CHANNEL_UNKNOWN, RM_CHANNEL_580, RM_CHANNEL_610 };
+
+static inline enum rm_channel_abi rm_channel_abi_for_branch(unsigned branch)
+{
+    switch (branch) {
+    case 580:
+    case 590:
+    case 595: return RM_CHANNEL_580;
+    case 610:
+    case 615:
+    case 620: return RM_CHANNEL_610;
+    default: return RM_CHANNEL_UNKNOWN;
+    }
+}
+
 /* An explicit size in a captured allocation takes precedence over the
  * loaded module version. Direct submissions use class-inferred sizes. */
 static inline bool rm_channel_uses_580(unsigned branch, size_t declared)
 {
-    return declared ? declared == sizeof(struct rm_channel_580) : branch == 580;
+    return declared ? declared == sizeof(struct rm_channel_580) :
+                      rm_channel_abi_for_branch(branch) == RM_CHANNEL_580;
 }
 
 union rm_channel_params {
@@ -48,7 +66,10 @@ static inline void *rm_channel_init(union rm_channel_params *out, unsigned branc
 #define CHANNEL_FIELDS { .hObjectError = error, .hObjectBuffer = va, \
                          .gpFifoOffset = ring, .gpFifoEntries = entries, \
                          .hUserdMemory = {userd}, .engineType = engine }
-    if (rm_channel_uses_580(branch, 0)) {
+    enum rm_channel_abi abi = rm_channel_abi_for_branch(branch);
+    if (abi == RM_CHANNEL_UNKNOWN)
+        return NULL;
+    if (abi == RM_CHANNEL_580) {
         out->legacy = (struct rm_channel_580)CHANNEL_FIELDS;
         return &out->legacy;
     }

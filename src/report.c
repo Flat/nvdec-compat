@@ -34,7 +34,7 @@ _Static_assert(sizeof(NV2080_CTRL_GPU_GET_NAME_STRING_PARAMS) == 0x44 &&
                offsetof(NV2080_CTRL_GPU_GET_NAME_STRING_PARAMS, gpuNameString.ascii) ==
                offsetof(struct gpu_name_before_595, text.ascii), "R595+ ASCII name prefix");
 
-/* libvdpau_nvidia 615.78.08, profile table at 0x6774c and limits at
+/* libvdpau_nvidia 615.78.08, profile table at 0x67740 and limits at
  * 0x1ebd0. Width and height have the same maximum. A zero bit means
  * there is no entry for this VDPAU profile in the recovered table. */
 static const struct {
@@ -43,7 +43,7 @@ static const struct {
     uint32_t bit;
     unsigned level, dimension, macroblocks;
 } profiles[] = {
-    {   0, "MPEG1",                      0x00000,   0,    0,      0 },
+    {   0, "MPEG1",                      0x00004,   0, 4096,  65536 },
     {   1, "MPEG2_SIMPLE",               0x00008,   3, 4096,  65536 },
     {   2, "MPEG2_MAIN",                 0x00008,   3, 4096,  65536 },
     {   6, "H264_BASELINE",              0x00001,  51, 4096,  65536 },

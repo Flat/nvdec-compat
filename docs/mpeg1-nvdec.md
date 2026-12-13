@@ -1,12 +1,12 @@
 # Direct MPEG-1 decode and EGL import
 
-The compatibility suite generates a 36-frame, 640×360 MPEG-1 transport stream from `testsrc2`. The fixture has four I pictures, nine P pictures and 23 B pictures. Its MPEG-1 path shares the MPEG-2 transport reader, default quantization matrices, slice table, NVDEC submission and reference scheduling. [Fixture generator](../samples/gencompat.sh) · [Shared decoder](../src/decode/mpeg2.c)
+MPEG-1 is no longer part of the compatibility suite. Earlier tests used a 36-frame, 640×360 MPEG-1 transport stream from `testsrc2`. The fixture has four I pictures, nine P pictures and 23 B pictures. Its MPEG-1 path shares the MPEG-2 transport reader, default quantization matrices, slice table, NVDEC submission and reference scheduling. [Shared decoder](../src/decode/mpeg2.c)
+
+The optional VDPAU reference utility remains available for existing streams.
 
 ```sh
-meson setup build
-meson compile -C build
-./samples/gencompat.sh --av1-variants --vdpau
-./build/nvdec_compat --vdpau-reference
+meson compile -C build mpeg1_vdpau_ref
+./build/mpeg1_vdpau_ref input.ts output.nv12
 ```
 
 ## Descriptor and display
@@ -17,7 +17,9 @@ Bind the current surface at index 0 and the past and future references at indice
 
 ## Reference and results
 
-FFmpeg 8.1.4 failed to initialize MPEG-1 VDPAU on the tested machine. The separate `mpeg1_vdpau_ref` client creates a `VDP_DECODER_PROFILE_MPEG1` decoder directly and reads back the video surfaces with `VdpVideoSurfaceGetBitsYCbCr`. This reference step uses VDPAU and X11. The direct compatibility program submits through the NVIDIA kernel driver and presents through EGL. [VDPAU reference client](../src/trace/mpeg1_vdpau.c)
+FFmpeg 8.1.4 omits `.frame_params` from [the MPEG-1 VDPAU accelerator](https://github.com/FFmpeg/FFmpeg/blob/n8.1.4/libavcodec/vdpau_mpeg12.c#L103-L162). With a hardware device context, [frame pool setup](https://github.com/FFmpeg/FFmpeg/blob/n8.1.4/libavcodec/vdpau.c#L139-L180) fails before the driver receives a decoder capability query. Supplying the MPEG-2 entry’s shared callback in a debugger produced all 36 frames byte-identical to the VDPAU reference on the RTX 5070.
+
+The separate `mpeg1_vdpau_ref` client creates a `VDP_DECODER_PROFILE_MPEG1` decoder directly and reads back the video surfaces with `VdpVideoSurfaceGetBitsYCbCr`. This reference step uses VDPAU and X11. The direct compatibility program submits through the NVIDIA kernel driver and presents through EGL. [VDPAU reference client](../src/trace/mpeg1_vdpau.c)
 
 Tracing the dedicated client on the GTX 1060 (580.196.11, C2B0) and RTX 5070 (615.78.08, CFB0) produced 36 identical pairs of 344-byte picture setups and matching NVDEC method sequences. Both used application 1, watchdog `0x0fffffff`, control `0x20d0` and execute 0. Including the host acquire, each picture took 41 words on Pascal and 42 on Blackwell. The [channel differences](rm-portability.md#mpeg-2-on-pascal-and-blackwell) are the same as for MPEG-2.
 

@@ -15,13 +15,14 @@ class TraceBatch(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         source = Path(__file__).resolve().parents[1] / "src/trace/trace-vdpau.py"
-        self.script = self.root / "trace-vdpau"
+        self.script = self.root / "trace-nvdec"
         shutil.copyfile(source, self.script)
-        (self.root / "rmtrace.so").touch()
+        (self.root / "rmtrace-cuvid.so").touch()
         self.program("nvdec_compat", 'echo "report $@"')
         for name in ("ffmpeg", "mpv"):
             self.program(name, """
 echo "$@"
+echo "$LD_PRELOAD"
 echo ioctl > "$RMTRACE_OUT"
 case "$*" in
     *slow.ts*) exec sleep 10 ;;
@@ -38,8 +39,11 @@ printf 'submission=1\\n  picture setup va=0x1 bytes=0 unavailable\\n  picture se
         path.chmod(0o700)
 
     def launch(self, *args):
+        env = dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}")
+        for key in ("DISPLAY", "WAYLAND_DISPLAY", "VDPAU_DRIVER"):
+            env.pop(key, None)
         return subprocess.run([sys.executable, self.script, "-o", self.archive, *args],
-                              env=dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}"),
+                              env=env,
                               cwd=self.root, capture_output=True, text=True, timeout=6)
 
     def test_partial_archive(self):
@@ -55,8 +59,44 @@ printf 'submission=1\\n  picture setup va=0x1 bytes=0 unavailable\\n  picture se
             self.assertIn("exit=23", summary)
             self.assertIn("004 PASS 'working video.ivf' exit=0 pushbuffers=1 picture_setups=1", summary)
             self.assertEqual(archive.extractfile("report.txt").read(), b"report --samples .\n")
-            self.assertIn(b"+vdpau", archive.extractfile("004/vdpau.log").read())
+            self.assertIn(b"+cuda", archive.extractfile("004/client.log").read())
             self.assertNotIn("reference.nv12", summary)
+
+    def test_headless_clients_without_vdpau(self):
+        for name in ("mpeg1-ipb.ts", "vp8.ivf", "av1.ivf", "mpeg2.ts", "a.hevc"):
+            (self.root / name).touch()
+        for client in ("ffmpeg", "mpv"):
+            with self.subTest(client=client):
+                result = self.launch("--samples", ".", "--client", client)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                with tarfile.open(self.archive) as archive:
+                    summary = archive.extractfile("capture.txt").read().decode()
+                    self.assertIn("captures=4 passed=4 incomplete=0", summary)
+                    self.assertNotIn("mpeg1-ipb.ts", summary)
+                    self.assertIn("backend=nvdec", summary)
+                    for index in range(1, 5):
+                        log = archive.extractfile(f"{index:03}/client.log").read()
+                        self.assertIn(b"rmtrace-cuvid.so", log)
+                        if client == "ffmpeg":
+                            self.assertIn(b"-hwaccel cuda -hwaccel_output_format cuda", log)
+                            self.assertIn(b"-pix_fmt +cuda -f null", log)
+                        else:
+                            self.assertIn(b"--vo=null --hwdec=nvdec-copy", log)
+                            self.assertIn(b"--hwdec-software-fallback=no", log)
+                self.archive.unlink()
+
+    def test_optional_vdpau(self):
+        (self.root / "a.ts").touch()
+        result = self.launch("--backend", "vdpau", "a.ts")
+        self.assertIn("missing rmtrace.so", result.stderr)
+        self.assertFalse(self.archive.exists())
+        (self.root / "rmtrace.so").touch()
+        result = self.launch("--backend", "vdpau", "a.ts")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with tarfile.open(self.archive) as archive:
+            log = archive.extractfile("001/client.log").read()
+            self.assertIn(b"rmtrace.so", log)
+            self.assertIn(b"+vdpau", log)
 
     def test_failed_report_keeps_results_and_captures(self):
         (self.root / "a.ts").touch()
@@ -88,9 +128,9 @@ printf 'submission=1\\n  picture setup va=0x1 bytes=0 unavailable\\n  picture se
         self.assertEqual(result.returncode, 0, result.stderr)
         with tarfile.open(self.archive) as archive:
             for index in ("001", "002"):
-                log = archive.extractfile(f"{index}/vdpau.log").read()
+                log = archive.extractfile(f"{index}/client.log").read()
                 self.assertIn(b"--frames=3", log)
-                self.assertIn(b"--hwdec=vdpau", log)
+                self.assertIn(b"--hwdec=nvdec-copy", log)
         before = self.archive.read_bytes()
         self.assertNotEqual(self.launch("a.ts").returncode, 0)
         self.assertEqual(before, self.archive.read_bytes())

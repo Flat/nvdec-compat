@@ -129,7 +129,7 @@ The decoded allocation stays in VRAM.
 ## Driver ABI on x86-64
 
 The [ABI probe](../tests/rm_abi.c) was compiled independently against
-the 580.196.11 and 615.78.08 tags. The working tree headers were 620.85.02.
+63 NVIDIA release tags from R580 through R620. Two representative branches are shown below.
 The following sizes and offsets are bytes.
 
 | Item | R580 | R615 | Consequence |
@@ -148,13 +148,22 @@ The following sizes and offsets are bytes.
 | engineType | 0x80 | 0x88 | Wrong layout can select the wrong engine |
 | DRM GET_DEV_INFO / NVKMS private import | 36 / 28 | 36 / 28 | Still query actual page kind, generation, sector layout and allocation support |
 
-The [R580 channel definition](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/580.196.11/src/common/sdk/nvidia/inc/alloc/alloc_channel.h#L296)
-and [R615 definition](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/615.78.08/src/common/sdk/nvidia/inc/alloc/alloc_channel.h)
-differ by an inserted hHandleVASpace and subsequent padding. The insertion
-appears in tag 610.43.02. Truncating a current struct or passing paramsSize
-zero leaves fields at incorrect offsets. The
-[GPU name change](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/580.196.11/src/common/sdk/nvidia/inc/ctrl/ctrl2080/ctrl2080gpu.h#L332)
-appears separately in tag 595.45.04. Avoid one global old/new ABI switch.
+NVIDIA added `hHandleVASpace` in [610.43.02](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/610.43.02/src/common/sdk/nvidia/inc/alloc/alloc_channel.h#L306-L320)
+([commit 57130a27](https://github.com/NVIDIA/open-gpu-kernel-modules/commit/57130a2702d565be81200ea2e114abcb0455e8bb)).
+All R595 tags checked, including [595.112.13](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/595.112.13/src/common/sdk/nvidia/inc/alloc/alloc_channel.h#L306-L320),
+still use the earlier layout. The extra handle shifts USERD fields and
+introduces padding. Passing a shorter size cannot correct those offsets.
+
+| Branches | Tags checked | GPU name bytes | Channel bytes | Reported channel ABI |
+|---|---:|---:|---:|---|
+| R580, R590 | 30 | 0x84 | 0x170 | R580 |
+| R595 | 23 | 0x44 | 0x170 | R580 |
+| R610, R615, R620 | 10 | 0x44 | 0x178 | R610 |
+
+The [ASCII-only GPU name layout](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/595.44.02/src/common/sdk/nvidia/inc/ctrl/ctrl2080/ctrl2080gpu.h#L312-L326)
+is already present in 595.44.02. Keep this decision independent of channel
+allocation. These checks establish header compatibility. Live test results
+are recorded separately in the [README](../README.md#gpu-support).
 
 ## Hardware evidence from R580 VDPAU
 
@@ -193,6 +202,34 @@ Both have an 8-byte GPFIFO entry and GPPut at 0x8c. Preserve ordering of
 command writes, ring writes and GPPut. The GP106 test confirmed the common context DMA, error notifier, VA and bind/schedule sequence. A matching FIFO class says
 nothing about the decoder's firmware descriptor layout.
 
+## Profile selection
+
+The tester prints the full driver version but uses its leading number to
+select the [channel allocation ABI](../src/rm_channel_580.h) from the
+table above. The report identifies the layout by the earliest supported
+branch that uses it. Other branches remain inventory-only for direct
+submission. The tracer can still capture another client's calls.
+
+[Profile selection](../src/rm_profile.c) checks for NVDEC0 and takes the
+first complete row below. GPU model and chip IDs are informational.
+
+| FIFO | USERMODE | Decoder | Submission | Codec suite |
+| --- | --- | --- | --- | --- |
+| CA6F | C661 required | CFB0 | Token | Full |
+| C06F | None required | C2B0 | GPPut | Common |
+
+The common suite covers MPEG-2, MPEG-4 Part 2, H.264, HEVC, VC-1 and
+8-bit VP9. The full suite adds VP8, AV1 and high-bit-depth VP9. The C06F
+path also enables the optional copy test when C1B5 and COPY0 are present.
+A decoder reported by discovery alone never enables submission.
+
+To add a branch, compare the ABI layouts below and update
+`rm_channel_abi_for_branch`. To add a hardware path, verify its FIFO,
+USERMODE, decoder methods and picture descriptors against a trace before
+adding a row to `paths`. Test each independently in `tests/rm_profile.c`.
+A matching profile allows testing. Only the hardware runs listed in the
+[README](../README.md#gpu-support) count as verified.
+
 ## Design and verification
 
 1. **Driver transport.** Keep version and per-request layouts on the RM
@@ -203,8 +240,8 @@ nothing about the decoder's firmware descriptor layout.
 2. **Device inventory and submission.** [rm_profile.c](../src/rm_profile.c)
    selects classes from the reported inventory and keeps execution permission
    separate. [channel.c](../src/channel.c) takes the selected FIFO,
-   USERMODE, engine and decoder. GB205 on 615.78.08 runs the codec suite. GP106 on
-   580.196.11 runs MPEG-1, MPEG-2, MPEG-4 Part 2, H.264, HEVC, VP9 Profile 0, VC-1 and synthetic DMA-BUF checks.
+   USERMODE, engine and decoder. GB205 on 615.78.08 and 620.85.02 runs the codec suite. GP106 on
+   580.196.11 runs MPEG-2, MPEG-4 Part 2, H.264, HEVC, VP9 Profile 0, VC-1 and synthetic DMA-BUF checks.
    Keep class-specific methods
    out of the driver version checks.
 3. **Memory and display.** Test system memory mapping, then VRAM,
@@ -222,7 +259,7 @@ without changing the active NVIDIA checkout as follows.
 
 ```sh
 mkdir -p build/abi
-for tag in 580.196.11 615.78.08; do
+for tag in 580.196.11 590.48.01 595.44.02 595.112.13 610.43.02 615.78.08 620.85.02; do
     dir=build/abi/$tag
     mkdir -p "$dir"
     git -C open-gpu-kernel-modules rev-parse --verify --quiet "refs/tags/$tag" >/dev/null ||
@@ -235,7 +272,8 @@ for tag in 580.196.11 615.78.08; do
     meson compile -C "$dir-build" rm-abi
     "$dir-build/rm-abi" > "$dir.txt"
 done
-diff -u build/abi/580.196.11.txt build/abi/615.78.08.txt
+diff -u build/abi/590.48.01.txt build/abi/595.44.02.txt
+diff -u build/abi/595.112.13.txt build/abi/610.43.02.txt
 ```
 
 Build the app with the normal modern headers. The older checkout above is
@@ -247,8 +285,8 @@ meson compile -C build
 ```
 
 The [tracer](../src/trace/submission.c) now recognizes the older decoder
-classes and selects R580 USERD offsets from the declared channel parameter
-size or, for unsized requests, the loaded R580 module version. Compare
+classes and selects USERD offsets from the declared channel parameter
+size or, for unsized requests, the loaded driver branch. Compare
 the reported candidate with the actual RM allocation under the channel.
 Inspect CPU mappings if USERD is missing. A class-list match remains a
 prediction until the allocation succeeds.

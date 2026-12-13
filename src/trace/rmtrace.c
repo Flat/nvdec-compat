@@ -4,13 +4,12 @@
  * Logs every ioctl on /dev/nvidia* (magic 'F'), decoding RM_ALLOC and
  * RM_CONTROL with their parameter blocks (before and, if changed, after the
  * call), plus open/close/dup/mmap/munmap on those fds. Intended to capture
- * exactly what libvdpau_nvidia.so asks the kernel for: channel group,
+ * the RM objects requested by CUVID or VDPAU, including the channel group,
  * channel, VA space, memory, usermode doorbell, NVDEC object, ...
  *
  *   meson setup build
  *   meson compile -C build
- *   RMTRACE_OUT=trace.log LD_PRELOAD=$PWD/build/rmtrace.so vdpauinfo
- *   RMTRACE_OUT=trace.log LD_PRELOAD=$PWD/build/rmtrace.so mpv --hwdec=vdpau clip.webm
+ *   ./build/trace-nvdec -o traces.tar.gz clip.webm
  *
  * Environment:
  *   RMTRACE_OUT      output file (default: stderr)
@@ -21,7 +20,7 @@
  *
  * Struct offsets used here for NVOS64 / NVOS54 / NVOS33 / NVOS46 were read
  * from libvdpau_nvidia.so 615.78.08; all other payloads are hexdumped raw.
- * RMTRACE_NVDEC enables VDPAU render-time GPFIFO and descriptor snapshots.
+ * RMTRACE_NVDEC enables per-picture GPFIFO and descriptor snapshots.
  */
 #define _GNU_SOURCE
 #include "submission.h"

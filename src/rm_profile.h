@@ -36,5 +36,5 @@ struct rm_profile {
     enum rm_suite suite;
 };
 
-struct rm_profile rm_select_profile(const struct gpu_info *gpu, const char *version);
+struct rm_profile rm_select_profile(const struct gpu_info *gpu, unsigned branch);
 #endif

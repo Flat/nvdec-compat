@@ -194,6 +194,8 @@ static int open_engine(struct channel *c, const struct rm_device *rm, const stru
     union rm_channel_params channel = {0};
     void *params = rm_channel_init(&channel, rm->branch, base + H_ERRCTX, hVA, ring_va,
                                    RING_ENTRIES, doorbell ? base + H_USERD : 0, engine);
+    if (!params)
+        return -ENOTSUP;
     h = base + H_CHAN;
     CHECK(rm_alloc(rm, hDev, &h, profile->fifo, params, 0), "alloc channel");
 

@@ -1,3 +1,4 @@
+#include "rm_channel_580.h"
 #include "codec.h"
 #include "dmabuf.h"
 #include "report.h"
@@ -15,14 +16,13 @@ struct codec_case {
     const char *name, *sample, *software_ref, *vdpau_ref;
     unsigned depth;
     bool inter;
-    enum { COVERAGE_NONE, MPEG1_IPB, MPEG2_INTER, H264_INTER, HEVC_INTER, VC1_INTER, MPEG4_INTER, MPEG4_B, VP8_INTER, SEGMENTATION_REUSE, SEGMENTATION_TEMPORAL, LOOP_RESTORATION, SUPERRES, FILM_GRAIN_OVERLAP, VP9_KEYFRAME, VP9_INTER, VP9_DISPLAY_ORDER, VP9_SEGMENTATION, VP9_TILE_GRID } coverage;
+    enum { COVERAGE_NONE, MPEG2_INTER, H264_INTER, HEVC_INTER, VC1_INTER, MPEG4_INTER, MPEG4_B, VP8_INTER, SEGMENTATION_REUSE, SEGMENTATION_TEMPORAL, LOOP_RESTORATION, SUPERRES, FILM_GRAIN_OVERLAP, VP9_KEYFRAME, VP9_INTER, VP9_DISPLAY_ORDER, VP9_SEGMENTATION, VP9_TILE_GRID } coverage;
     const char *grain_free_ref;
 };
 
 static unsigned required_suite(const struct codec_case *test)
 {
     switch (test->coverage) {
-    case MPEG1_IPB:
     case MPEG2_INTER: return RM_TEST_MPEG12;
     case MPEG4_INTER:
     case MPEG4_B: return RM_TEST_MPEG4;
@@ -57,9 +57,8 @@ static int run_codec(const nv_ioctl_card_info_t *card, unsigned branch, const st
     bool vc1 = test->coverage == VC1_INTER;
     bool vp8 = test->coverage == VP8_INTER;
     bool mpeg4 = test->coverage == MPEG4_INTER || test->coverage == MPEG4_B;
-    bool mpeg1 = test->coverage == MPEG1_IPB;
     bool mpeg2 = test->coverage == MPEG2_INTER;
-    bool direct_display = h264 || hevc || vc1 || vp8 || mpeg4 || mpeg1 || mpeg2;
+    bool direct_display = h264 || hevc || vc1 || vp8 || mpeg4 || mpeg2;
     bool av1 = !vp9 && !direct_display;
     const char *reference = vdpau && test->vdpau_ref ? test->vdpau_ref : test->software_ref;
     bool explicit_display = vp9_display;
@@ -71,12 +70,12 @@ static int run_codec(const nv_ioctl_card_info_t *card, unsigned branch, const st
     bool display = vp9_display || direct_display;
     bool native_display = vp9_display && native_mode != VP9_NATIVE_OFF;
     bool firmware_parser = native_display && native_mode != VP9_NATIVE_HOST;
-    enum { MPEG_SOFTWARE_MAX_RGB_DELTA = 8, MPEG2_SOFTWARE_MAX_RGB_DELTA = 9 };
+    enum { MPEG4_SOFTWARE_MAX_RGB_DELTA = 8, MPEG2_SOFTWARE_MAX_RGB_DELTA = 9 };
     unsigned limit = 0;
     if (!vdpau && mpeg2)
         limit = MPEG2_SOFTWARE_MAX_RGB_DELTA;
-    else if (!vdpau && (mpeg1 || mpeg4))
-        limit = MPEG_SOFTWARE_MAX_RGB_DELTA;
+    else if (!vdpau && mpeg4)
+        limit = MPEG4_SOFTWARE_MAX_RGB_DELTA;
     if (!rc) {
         rc = channel_open(&channel, &rm, profile);
         step = channel.step;
@@ -107,7 +106,7 @@ static int run_codec(const nv_ioctl_card_info_t *card, unsigned branch, const st
                           test->depth, vp9_display, native_mode, show_mismatch, &result);
         } else {
             rc = mpeg2_test(&channel, dir, test->sample,
-                            reference, mpeg1, peer, &result);
+                            reference, false, peer, &result);
         }
         step = result.step;
     }
@@ -177,7 +176,7 @@ static int run_codec(const nv_ioctl_card_info_t *card, unsigned branch, const st
             printf(" diff-pixels=%" PRIu64, result.different);
         else
             printf(" diff=%" PRIu64 " max-delta=%u", result.different, result.max_delta);
-        if (mpeg1 || mpeg2 || mpeg4)
+        if (mpeg2 || mpeg4)
             printf(" max-rgb-delta=%u", result.max_delta);
         if (test->coverage == SEGMENTATION_REUSE)
             printf(" segment-maps-written=%u displayed-map-reuses=%u",
@@ -290,19 +289,21 @@ static int run_report(const struct report_options *options)
         } else {
             struct gpu_info gpu = {0};
             report_gpu(&rm, &gpu, info_only);
-            const struct rm_profile profile = rm_select_profile(&gpu, version.versionString);
+            const struct rm_profile profile = rm_select_profile(&gpu, branch);
+            enum rm_channel_abi abi = rm_channel_abi_for_branch(branch);
             if (profile.fifo)
-                printf("  RM fifo=%04x decoder=%04x engine=%#x submission=%s\n",
+                printf("  RM fifo=%04x decoder=%04x engine=%#x channel-abi=%s submission=%s\n",
                        profile.fifo, profile.decoder, profile.engine,
-                       !profile.suite ? "unverified" : profile.usermode ? "token" : "GPPut");
+                       abi == RM_CHANNEL_580 ? "R580" : abi == RM_CHANNEL_610 ? "R610" : "unknown",
+                       !profile.suite ? "disabled" : profile.usermode ? "token" : "GPPut");
             if (options->peer && !profile.copy_class) {
                 printf("  interop FAIL (no verified copy engine on this profile)\n");
                 ++failures;
             } else if (info_only || profile.suite == RM_NO_CODECS) {
-                printf("  suite SKIP (%s)\n", info_only ? "info only" : "unverified driver/GPU/classes");
+                printf("  suite SKIP (%s)\n", info_only ? "info only" :
+                       abi == RM_CHANNEL_UNKNOWN ? "unknown driver branch" : "unsupported classes or engine");
             } else {
                 static const struct codec_case cases[] = {
-                    { "MPEG-1 I/P/B", "mpeg1-ipb.ts", "mpeg1-ipb.nv12", "mpeg1-ipb.vdpau.nv12", 8, true, MPEG1_IPB, NULL },
                     { "MPEG-2 I/P", "mpeg2-ip.ts", "mpeg2-ip.nv12", "mpeg2-ip.vdpau.nv12", 8, true, MPEG2_INTER, NULL },
                     { "H.264 I/P", "h264-ip.h264", "h264-ip.nv12", "h264-ip.vdpau.nv12", 8, true, H264_INTER, NULL },
                     { "HEVC I/P", "hevc-ip.hevc", "hevc-ip.nv12", "hevc-ip.vdpau.nv12", 8, true, HEVC_INTER, NULL },

@@ -52,37 +52,50 @@ compat = executable('nvdec_compat',
   ],
 )
 
-vdpau = dependency('vdpau')
-x11 = dependency('x11')
-tracer = shared_module('rmtrace',
-  'src/trace/rmtrace.c', 'src/trace/submission.c',
-  name_prefix: '',
+# Both clients share the RM mapping and NVDEC submission tracker.
+trace_core = static_library('trace-core', 'src/trace/rmtrace.c', 'src/trace/submission.c',
   include_directories: nv_headers,
   # Interpose both open and open64 (and their mmap/openat counterparts).
   c_args: ['-U_FILE_OFFSET_BITS'],
   override_options: ['c_std=gnu23'],
-  dependencies: [
-    cc.find_library('dl'),
-    vdpau.partial_dependency(compile_args: true, includes: true),
-    x11.partial_dependency(compile_args: true, includes: true),
-  ],
+  pic: true,
 )
+dl = cc.find_library('dl')
+cuvid_tracer = shared_module('rmtrace-cuvid', 'src/trace/cuvid.c',
+  name_prefix: '', link_whole: trace_core, dependencies: dl,
+)
+trace_deps = [compat, cuvid_tracer]
 
-# The launcher locates both binaries beside its own executable.
-custom_target('trace-vdpau',
-  input: 'src/trace/trace-vdpau.py',
-  output: 'trace-vdpau',
-  command: [find_program('install'), '-m', '755', '@INPUT@', '@OUTPUT@'],
-  depends: [compat, tracer],
-  build_by_default: true,
-)
+# Optional X11 reference tools for comparing the two driver paths.
+vdpau = dependency('vdpau', required: get_option('vdpau'))
+x11 = dependency('x11', required: get_option('vdpau'))
+if vdpau.found() and x11.found()
+  trace_deps += shared_module('rmtrace', 'src/trace/vdpau.c',
+    name_prefix: '', link_whole: trace_core,
+    dependencies: [
+      dl,
+      vdpau.partial_dependency(compile_args: true, includes: true),
+      x11.partial_dependency(compile_args: true, includes: true),
+    ],
+  )
+  executable('mpeg1_vdpau_ref',
+    'src/trace/mpeg1_vdpau.c', 'src/decode/mpeg2_ts.c',
+    include_directories: [headers, nv_headers],
+    dependencies: [vdpau, x11],
+    build_by_default: false,
+  )
+endif
 
-executable('mpeg1_vdpau_ref',
-  'src/trace/mpeg1_vdpau.c', 'src/decode/mpeg2_ts.c',
-  include_directories: [headers, nv_headers],
-  dependencies: [vdpau, x11],
-  build_by_default: false,
-)
+# Keep the old launcher name for existing checkouts and scripts.
+foreach launcher : ['trace-nvdec', 'trace-vdpau']
+  custom_target(launcher,
+    input: 'src/trace/trace-vdpau.py',
+    output: launcher,
+    command: [find_program('install'), '-m', '755', '@INPUT@', '@OUTPUT@'],
+    depends: trace_deps,
+    build_by_default: true,
+  )
+endforeach
 
 sh = find_program('sh')
 run_target('compat-samples', command: [sh, files('samples/gencompat.sh'), '--av1-variants'])
@@ -99,4 +112,4 @@ abi = executable('rm-abi', 'tests/rm_abi.c',
 )
 test('check-rm-profile', profile_check)
 test('rm-abi', abi)
-test('trace-vdpau', find_program('python3'), args: files('tests/test_trace_vdpau.py'))
+test('trace-nvdec', find_program('python3'), args: files('tests/test_trace_vdpau.py'))

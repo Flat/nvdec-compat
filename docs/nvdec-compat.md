@@ -1,6 +1,6 @@
 # NVDEC compatibility report
 
-From the repository root on Linux x86-64, build with Meson 1.3 or later, Ninja, Python 3, a GNU C23-capable compiler, `pkg-config`, EGL, GLES, libdrm, SDL2, VDPAU and GStreamer codecparser development headers, and the NVIDIA source/header checkouts. FFmpeg with MPEG-2, libx264, libx265, libaom, SVT-AV1, dav1d and libvpx generates the test streams and references.
+From the repository root on Linux x86-64, build with Meson 1.3 or later, Ninja, Python 3, a GNU C23-capable compiler, `pkg-config`, EGL, GLES, libdrm, SDL2 and GStreamer codecparser development headers, and the NVIDIA source/header checkouts. FFmpeg with MPEG-2, libx264, libx265, libaom, SVT-AV1, dav1d and libvpx generates the test streams and references.
 
 ```sh
 ./fetch-nvidia.sh
@@ -11,7 +11,7 @@ meson compile -C build compat-samples
 ./build/nvdec_compat
 ```
 
-Run `meson setup` once per build directory. The default build produces `nvdec_compat`, `rmtrace.so` and `trace-vdpau`. The tests exercise RM profile selection, print the RM ABI sizes and check the trace launcher without using a GPU. Run `meson compile -C build --clean` to clean build products.
+Run `meson setup` once per build directory. The default build produces `nvdec_compat`, `rmtrace-cuvid.so` and `trace-nvdec`. Meson adds the optional `rmtrace.so` VDPAU tracer when X11 and VDPAU development packages are available. Use `-Dvdpau=disabled` to omit those tools. The tests exercise RM profile selection, print the RM ABI sizes and check the trace launcher without using a GPU. Run `meson compile -C build --clean` to clean build products.
 
 [`fetch-nvidia.sh`](../fetch-nvidia.sh) clones the latest commit from each default branch into `open-gpu-doc` and `open-gpu-kernel-modules` in the repository root. It skips existing directories containing the expected headers. To use checkouts elsewhere, skip the script and pass their paths at setup time.
 
@@ -50,7 +50,7 @@ ls -l /dev/dri/by-path/*-render
 
 This opt-in mode runs only the two 640×360 MPEG-2 streams. The normal suite
 continues to sample the original NVIDIA surfaces. The copy path requires the
-verified GP106 profile on 580.196.11, class C1B5 and COPY0. The program
+C06F/C2B0 profile, class C1B5 and COPY0. It was tested on GP106 with 580.196.11. The program
 matches the requested node to an EGL device and prints its GL renderer.
 
 On Intel HD Graphics 4600, Mesa advertised linear NV12 and two Intel
@@ -78,31 +78,43 @@ Both streams passed on the HD 4600 with 36 copies and one video import each.
 All 72 rendered frames matched VDPAU with zero RGB delta, including 23 B
 pictures. The comparison measures rendered colors.
 
-## Capture a VDPAU trace
+## Capture NVDEC traces
 
-Run the Python 3 script generated alongside `rmtrace.so` and `nvdec_compat` by
-`meson compile -C build`. It replaces the previous single-file `--trace-vdpau`
-option. Use an NVIDIA X11 display and an existing VDPAU-capable FFmpeg or
-mpv. The selected display determines the VDPAU device. `--minor` filters
-only the report. The capture runs independently of the direct decoder allowlist.
+The default launcher uses NVDEC for every codec and works on Wayland or
+without a display server. It needs x86-64 glibc, the NVIDIA CUDA and CUVID
+driver libraries, and an NVDEC-capable FFmpeg or mpv. The capture runs
+independently of the [direct decoder profile selection](rm-portability.md#profile-selection). Use `CUDA_VISIBLE_DEVICES`
+to select the CUDA GPU. `--minor` filters only the report.
 
 ```sh
 # All generated videos in samples/compat, one archive
-./build/trace-vdpau -o traces.tar.gz
+./build/trace-nvdec -o traces.tar.gz
 # Just the requested inputs
-./build/trace-vdpau --frames 8 -o short.tar.gz samples/compat/mpeg2-ipb.ts samples/compat/hevc-ip.hevc
-# mpv uses its native VDPAU output and can open a window per video
-./build/trace-vdpau --client mpv --samples /path/to/videos -o mpv.tar.gz
+./build/trace-nvdec --frames 8 -o short.tar.gz samples/compat/mpeg2-ipb.ts samples/compat/hevc-ip.hevc
+# Alternative headless client
+./build/trace-nvdec --client mpv --samples /path/to/videos -o mpv.tar.gz
 tar -xOzf traces.tar.gz report.txt capture.txt
 ```
 
-With no explicit files the script selects videos in the sample directory
-by suffix, skipping raw references, CDFs and other sidecars. It does not
-recurse. Explicit local files can have other extensions. Each gets a fresh
-process with the NVIDIA backend and tracer preloaded. FFmpeg requests VDPAU
-frames and discards the output. mpv uses `--hwdec=vdpau --vo=vdpau` with
-software fallback disabled. Defaults are 16 output frames and a 60-second
-timeout per process. Adjust with `--frames` and `--timeout`.
+With no explicit files the script selects videos by suffix in the sample
+directory, excluding sidecars and the retired `mpeg1-ipb.ts` fixture.
+It does not recurse. Explicit local files can have other extensions.
+Each capture starts a fresh process with the tracer preloaded. Defaults
+are 16 output frames and a 60-second timeout per process. Adjust with
+`--frames` and `--timeout`. Reordering, hidden pictures and client buffering
+can cause the number of decoded pictures to exceed the output frame limit.
+
+FFmpeg requests CUDA frames with `-hwaccel cuda -hwaccel_output_format cuda`
+and sends them to the null muxer with `-pix_fmt +cuda`, avoiding pixel
+readback. mpv uses `--hwdec=nvdec-copy --vo=null` with software fallback
+disabled. This copies decoded output to host memory for mpv without
+creating a graphics context. Both clients use the [CUVID hook](../src/trace/cuvid.c)
+to snapshot the NVDEC ring after each `cuvidDecodePicture`.
+
+The old launcher name `trace-vdpau` also defaults to NVDEC. For a comparison
+on X11, use `--backend vdpau` with a supported input and the optional
+VDPAU tracer. Only that backend uses `DISPLAY` to select a GPU. VDPAU
+has no VP8 profile.
 
 The tracer runs `nvdec_compat` once and saves its output and errors as
 `report.txt` in the archive. The default includes all enabled direct tests
@@ -111,21 +123,21 @@ Use `--info-only` to skip direct tests. The previous `--full-report` option
 still works. A failed compatibility run does not prevent trace collection.
 
 The top-level `capture.txt` records the report exit status and maps numbered
-directories to filenames and results. Each directory contains `rmtrace.log`,
-`nvdec.log`, `vdpau.log` (client output) and its own `capture.txt`. The
+directories to filenames and results. Each attempted capture contains `rmtrace.log`,
+`nvdec.log`, `client.log` (client output) and its own `capture.txt`. The
 script refuses to overwrite existing archives. It returns nonzero for
 a failed report or any incomplete capture and keeps the archive. A client
 failure, timeout, empty RM log or absence of pushbuffers or readable picture
 setups makes that input incomplete. PASS confirms capture, not pixel accuracy.
 
-On the RTX 5070 with driver 615.78.08, FFmpeg captured 25 of 27 fixtures.
-MPEG-1 and VP8 produced no VDPAU submissions through either client here.
-The optional MPEG-1 reference generator remains separate from tracing.
+On the RTX 5070 with driver 615.78.08, both clients captured all 26
+fixtures with `DISPLAY` and `WAYLAND_DISPLAY` unset.
+
 Review the archive before sharing. It excludes the input files, but logs
 can contain paths, process addresses, compressed video data and bytes adjacent
 to firmware descriptors.
 
-`nvdec.log` contains GPFIFO entries' command words in hexadecimal and picture setup bytes resolved from `SET_DRV_PIC_SETUP_OFFSET`. Each entry identifies the render call, RM client, channel, decoder, ring slot, and GPU address. Capture follows RM mappings and snapshots the NVDEC ring after the VDPAU decoder render callback. It uses the known MPEG-2 struct length, or a bounded read ending at the slice-table address or mapping limit for other formats. The log identifies the sizing rule. Setup bytes captured with a mapping window can include adjacent data.
+`nvdec.log` contains GPFIFO entries' command words in hexadecimal and picture setup bytes resolved from `SET_DRV_PIC_SETUP_OFFSET`. Each entry identifies the render call, RM client, channel, decoder, ring slot, and GPU address. Capture follows RM mappings and snapshots the NVDEC ring after the VDPAU render or CUVID decode call. It uses the known MPEG-2 or VP8 struct length, or a bounded read ending at the slice-table address or mapping limit for other formats. The log identifies the sizing rule. Setup bytes captured with a mapping window can include adjacent data.
 
 This is a render-time snapshot. GPU-only mappings, unfamiliar channel or packet layouts, overwritten ring entries, and stores after the last callback can limit coverage. The tracer follows USERD PUT when readable and otherwise records changed GPFIFO entries. The fallback can miss identical entries reused after ring wrap. Capture is capped at 256 submissions per process. The archive records inaccessible setup addresses when they can be identified. Direct doorbell stores are outside the snapshot. To enable the same capture when preloading another VDPAU client, set `RMTRACE_NVDEC` to the output log path alongside `RMTRACE_OUT`.
 
@@ -133,7 +145,6 @@ This is a render-time snapshot. GPU-only mappings, unfamiliar channel or packet 
 
 | Case | Verification |
 | --- | --- |
-| MPEG-1 I/P/B | A 36-frame moving 640×360 transport stream shares the MPEG-2 parser, channel submission and reference ordering. The suite imports the decode/reference surfaces directly as native NV12 in EGL. The rendered comparison is exact against VDPAU and allows an RGB per-channel delta of 8 against software FFmpeg. [MPEG-1 decode and EGL notes](mpeg1-nvdec.md) |
 | MPEG-2 I/P and I/P/B | Two 36-frame moving 640×360 transport streams. Each case opens a clean channel, verifies host and NVDEC semaphores and compares every display frame through native NV12 EGL. The FFmpeg software comparison allows a peak RGB channel delta of 9 for reconstruction and rounding differences. VDPAU requires zero differing pixels. |
 | MPEG-4 Part 2 I/P and I/P/B | Two moving 640×360 elementary streams exercise Simple and Advanced Simple. The suite uses the original VRAM allocations for decode, references and native EGL. It checks every displayed frame against FFmpeg with an RGB per-channel limit of 8, or against VDPAU with an exact RGB comparison. [MPEG-4 Part 2 decode and EGL notes](mpeg4-nvdec.md) |
 | H.264 I/P | A 12-frame progressive 640×360 Constrained Baseline Annex B stream. Direct NVDEC decode and prediction share two NV12 VRAM surfaces with native EGL import. Every rendered frame matches both the software and VDPAU references on GP106 and GB205. [H.264 decode and EGL notes](h264-nvdec.md) |
@@ -162,9 +173,9 @@ On GP106 the five VP9 Profile 0 cases always use host parsing and native NV12 EG
 
 On a graphical desktop, run `./build/nvdec_compat --vp9-show-mismatch` to open a window for the first mismatched frame of each moving VP9 fixture. Native EGL RGB is on the left and the same frame from libvpx is on the right. The window title identifies the format and zero-based display-frame index. Close the window or press Escape to continue. The test still reports the original pixel differences and its exit status.
 
-GB205 on `615.78.08` with CA6F/C661/CFB0 runs the full suite. GP106 on `580.196.11` with C06F/C2B0 runs MPEG-1, MPEG-2, MPEG-4 Part 2, H.264, HEVC, 8-bit VP9, VC-1 and the synthetic DMA-BUF checks. Both require NVDEC0. See the [trace comparison and hardware results](rm-portability.md#mpeg-2-on-pascal-and-blackwell). Other configurations report inventory only. Missing fixtures or an unavailable DRM node are shown as skips. The process exits nonzero for a failed test, a failed inventory operation, or no matching GPU. An EGL rejection of a pair the driver did not advertise is reported as a compatibility result.
+GB205 on `615.78.08` and `620.85.02` with CA6F/C661/CFB0 runs the full suite. GP106 on `580.196.11` with C06F/C2B0 runs MPEG-2, MPEG-4 Part 2, H.264, HEVC, 8-bit VP9, VC-1 and the synthetic DMA-BUF checks. Both require NVDEC0. See the [trace comparison and hardware results](rm-portability.md#mpeg-2-on-pascal-and-blackwell). Other configurations report inventory only. Missing fixtures or an unavailable DRM node are shown as skips. The process exits nonzero for a failed test, a failed inventory operation, or no matching GPU. An EGL rejection of a pair the driver did not advertise is reported as a compatibility result.
 
-For exact MPEG-1, MPEG-2, MPEG-4 Part 2, H.264, HEVC, VC-1 and VP9 Profile 0 comparisons on a machine with a working VDPAU X display, generate hardware references and select them explicitly. The MPEG-1 reference uses a separate client built by the script from the VDPAU and X11 development packages.
+For exact MPEG-2, MPEG-4 Part 2, H.264, HEVC, VC-1 and VP9 Profile 0 comparisons on a machine with a working VDPAU X display, generate hardware references and select them explicitly.
 
 ```sh
 ./samples/gencompat.sh --vdpau
@@ -185,4 +196,4 @@ See the [codec feature coverage matrix](nvdec-codec-coverage.md) for the publish
 
 The inventory and report are in [report.c](../src/report.c), the typed ioctl layer in [rm.c](../src/rm.c), and channel submission in [channel.c](../src/channel.c). The codec cases live in [mpeg2.c](../src/decode/mpeg2.c) and [av1.c](../src/decode/av1.c), with shared NV12 comparison in [codec.c](../src/decode/codec.c). [dmabuf.c](../src/dmabuf.c) handles DRM export and EGL import.
 
-The [batch script](../src/trace/trace-vdpau.py) and [preload tracer](../src/trace/rmtrace.c) live in `src/trace`. If you configured a different Meson build directory, pass it to the fixture generator with `BUILD_DIR=out ./samples/gencompat.sh --vdpau`. It builds `mpeg1_vdpau_ref` on demand.
+The [batch script](../src/trace/trace-vdpau.py) and [preload tracer](../src/trace/rmtrace.c) live in `src/trace`.

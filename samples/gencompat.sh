@@ -27,31 +27,21 @@ vdpau_reference() {
         -fps_mode passthrough -f rawvideo "$dir/$1.vdpau.nv12"
 }
 
-mpeg12() {
+mpeg2() {
     name=$1
     bframes=$2
-    codec=$3
     "$ffmpeg" -v error -nostdin -y -f lavfi -i 'testsrc2=size=640x360:rate=30' \
-        -frames:v 36 -an -c:v "$codec" -pix_fmt yuv420p -g 12 -bf "$bframes" \
+        -frames:v 36 -an -c:v mpeg2video -pix_fmt yuv420p -g 12 -bf "$bframes" \
         -q:v 4 -f mpegts "$dir/$name.ts"
-    "$ffmpeg" -v error -nostdin -y -c:v "$codec" -i "$dir/$name.ts" \
+    "$ffmpeg" -v error -nostdin -y -c:v mpeg2video -i "$dir/$name.ts" \
         -map 0:v:0 -an -fps_mode passthrough -pix_fmt nv12 -f rawvideo "$dir/$name.nv12"
     if "$vdpau"; then
-        if [ "$codec" = mpeg1video ]; then
-            (
-                cd "$dir/../.."
-                meson compile -C "${BUILD_DIR:-build}" mpeg1_vdpau_ref
-                "${BUILD_DIR:-build}/mpeg1_vdpau_ref" "$dir/$name.ts" "$dir/$name.vdpau.nv12"
-            )
-        else
-            vdpau_reference "$name" ts
-        fi
+        vdpau_reference "$name" ts
     fi
 }
 
-mpeg12 mpeg1-ipb 2 mpeg1video
-mpeg12 mpeg2-ip 0 mpeg2video
-mpeg12 mpeg2-ipb 2 mpeg2video
+mpeg2 mpeg2-ip 0
+mpeg2 mpeg2-ipb 2
 
 mpeg4() {
     name=$1

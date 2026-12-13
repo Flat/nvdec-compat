@@ -11,7 +11,7 @@ A separate [284×160 native EGL sweep](nvdec-small-surfaces.md) tests shared lum
 
 | Codec | NVDEC / NVDECODE published scope | NVIDIA VDPAU 615.78.08 profile scope | Direct status |
 | --- | --- | --- | --- |
-| MPEG-1 Video | 8-bit 4:2:0 MPEG-1 | MPEG-1 from feature set C | Partial. Progressive I/P/B and native NV12 EGL import verified |
+| MPEG-1 Video | 8-bit 4:2:0 MPEG-1 | MPEG-1 from feature set C | Historical. Progressive I/P/B and native NV12 EGL import verified |
 | MPEG-2 Video | Simple and Main, 8-bit 4:2:0 | Simple and Main from C | Partial. Progressive Main-style I/P and I/P/B fixtures |
 | MPEG-4 Part 2 | Simple and Advanced Simple, 8-bit 4:2:0 | Simple, Advanced Simple and DivX 4/5 QMobile, Mobile, Home Theater and HD 1080p from C | Partial. Progressive Simple I/P and Advanced Simple I/P/B with native NV12 EGL import |
 | VC-1 | Simple, Main and Advanced, 8-bit 4:2:0. Include WMV3 and Advanced Profile framing in the test plan | Simple, Main and Advanced from C | Partial. Progressive Advanced Profile I/P and native NV12 EGL import verified |
@@ -45,7 +45,7 @@ The in-tree [C9B0 method definitions](../open-gpu-doc/classes/video/clc9b0.h) an
 
 Both MPEG-2 fixtures passed native NV12 EGL verification against VDPAU on [GP106 and GB205](rm-portability.md#mpeg-2-on-pascal-and-blackwell). All 72 displayed frames per GPU matched exactly in RGB using the same VRAM surfaces for decode, references and display. Peak RGB deltas against FFmpeg software were 8 for I/P and 9 for I/P/B on both GPUs. [MPEG-2 implementation and layout experiments](mpeg2-nvdec.md) · [TS reader](../src/decode/mpeg2_ts.c)
 
-All 36 MPEG-1 frames match the EGL rendering of the VDPAU reference in display order. The direct suite imports its reconstruction surfaces as native NV12. [MPEG-1 implementation and verification](mpeg1-nvdec.md)
+The retired MPEG-1 fixture matched the VDPAU reference in display order for all 36 frames through native NV12 EGL import. [MPEG-1 implementation and verification](mpeg1-nvdec.md)
 
 ## AV1
 
@@ -139,7 +139,7 @@ The direct suite verifies progressive Main 8-bit 4:2:0 IDR/P, CABAC, short-term 
 
 ## VP8
 
-The direct suite verifies 12 moving version 0 pictures through native NV12 EGL sampling against libvpx. The fixture uses one token partition and displays every picture. [VP8 implementation and verification](vp8-nvdec.md)
+The trace batch captures VP8 via NVDEC through CUVID. The direct suite verifies 12 moving version 0 pictures through native NV12 EGL sampling against libvpx. The fixture uses one token partition and displays every picture. [VP8 implementation and verification](vp8-nvdec.md)
 
 | Feature to cover | Fixture notes |
 | --- | --- |
