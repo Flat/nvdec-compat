@@ -23,11 +23,11 @@ log the memory type at the VA entry point.
   modifier. A missing modifier is **unknown**. Explicit linear is a
   different case.
 
-The local [nvCreateSurfaces2 implementation](../nvidia-vaapi-driver/src/vabackend.c#L1806)
-calls [parseSurfaceImportAttributes](../nvidia-vaapi-driver/src/vabackend.c#L1403).
+The [nvCreateSurfaces2 implementation in nvidia-vaapi-driver](https://github.com/elFarto/nvidia-vaapi-driver/blob/443050726fdb30888a2ced1cea1c5d036ea3b15c/src/vabackend.c#L1806)
+calls [parseSurfaceImportAttributes](https://github.com/elFarto/nvidia-vaapi-driver/blob/443050726fdb30888a2ced1cea1c5d036ea3b15c/src/vabackend.c#L1403).
 Its PRIME 2 handling flattens pitches and offsets, drops object indices
 and modifiers, and adds object sizes. That can count a shared allocation
-twice. [createImportedBackingImage](../nvidia-vaapi-driver/src/vabackend.c#L1604)
+twice. [createImportedBackingImage](https://github.com/elFarto/nvidia-vaapi-driver/blob/443050726fdb30888a2ced1cea1c5d036ea3b15c/src/vabackend.c#L1604)
 can recognize an existing backing or try mmap and CUDA. A direct decoder
 should retain the per-object and per-plane metadata and validate it before
 creating an RM mapping.

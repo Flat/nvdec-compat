@@ -3,7 +3,9 @@
 The compatibility suite decodes generated 640×360 VP9 Profile 0 fixtures into NV12 and moving 10-bit and 12-bit Profile 2 fixtures into P010 and P012 through the NVIDIA kernel driver. It builds the descriptor, probability table and tile record from the IVF input. It requires no saved pushbuffer, VDPAU library or probability capture at runtime. The default reference is libvpx. The GTX 1060 runs Profile 0 and the RTX 5070 also runs Profile 2.
 
 ```sh
-make nvdec_compat compat-samples
+meson setup build
+meson compile -C build
+meson compile -C build compat-samples
 ./build/nvdec_compat
 ```
 
@@ -113,7 +115,8 @@ Each generated Profile 2 fixture contains two keyframes and 22 inter pictures th
 ## Zero-copy DMA-BUF rendering
 
 ```sh
-make nvdec_compat compat-samples
+meson compile -C build
+meson compile -C build compat-samples
 ./build/nvdec_compat --vp9-display
 ```
 
@@ -136,7 +139,8 @@ Verified on the RTX 5070 with driver 615.78.08. This is a shader-based display p
 The [NVIDIA Vulkan Video trace](vp9-vulkan.md) verified direct DMA-BUF sampling of 72 VP9 pictures through native EGL using NVDEC application `0x11`. The historical mismatch results below used `reserved5=0`. The [current direct implementation](#direct-firmware-parser-and-native-egl) selects the native layout on both paths.
 
 ```sh
-make nvdec_compat compat-samples
+meson compile -C build
+meson compile -C build compat-samples
 ./build/nvdec_compat --vp9-native-display
 ```
 
@@ -144,7 +148,7 @@ This probe exports the original NVDEC reconstruction and tries a composed NV12, 
 
 ### What the export describes
 
-A DMA-BUF FD identifies the allocation. The client also needs the FourCC, pitches, offsets and modifier. The probe exports one RM memory object to an NVIDIA control FD, wraps that allocation as block-linear memory with NVKMS and exports the GEM handle as a PRIME FD. That FD goes into both plane descriptors. The NVKMS wrapper takes the pitch in 64-byte blocks and the block height as the log2 of the number of GOBs. The EGL modifier is built separately from the device capabilities in `DRM_IOCTL_NVIDIA_GET_DEV_INFO_575` and the chosen block height. Those capabilities describe the device’s generic layout and do not measure the decoded allocation. [Export implementation](../src/dmabuf.c) [DRM modifier fields](https://github.com/torvalds/linux/blob/master/include/uapi/drm/drm_fourcc.h)
+A DMA-BUF FD identifies the allocation. The client also needs the FourCC, pitches, offsets and modifier. The probe exports one RM memory object to an NVIDIA control FD, wraps that allocation as block-linear memory with NVKMS and exports the GEM handle as a PRIME FD. That FD goes into both plane descriptors. The NVKMS wrapper takes the pitch in 64-byte blocks and the block height as the log2 of the number of GOBs. The EGL modifier is built separately from the device capabilities in `DRM_IOCTL_NVIDIA_GET_DEV_INFO` and the chosen block height. Those capabilities describe the device’s generic layout and do not measure the decoded allocation. [Export implementation](../src/dmabuf.c) [DRM modifier fields](https://github.com/torvalds/linux/blob/master/include/uapi/drm/drm_fourcc.h)
 
 | FourCC | Storage bits per component | Pitch of both planes | Luma offset | UV offset |
 | --- | ---: | ---: | ---: | ---: |
@@ -216,7 +220,7 @@ The logged string `0x300000000606014d` has vendor byte `0x30` if taken literally
 
 A temporary build set NVDEC's picture-wide `gob_height=3`, used 128-row blocks in NVKMS and EGL, and padded the Y and UV allocations to 384 and 256 rows. The raw view matched all 72 libvpx frames. Native EGL accepted the padded reconstruction exports with the 16-GOB modifier, with exactly the same mismatch counts as the 2-GOB case at all three depths. The fixed-size synthetic allocations in the temporary build still failed at that height. They had not received the larger padding.
 
-The ordinary direct VA-API resolve path populates the exported backing image through a CUDA copy from the mapped CUVID output. Its advertised modifier describes that backing image. [Direct export copy](../nvidia-vaapi-driver/src/direct/direct-export-buf.c#L1073)
+The ordinary direct VA-API resolve path populates the exported backing image through a CUDA copy from the mapped CUVID output. Its advertised modifier describes that backing image. [Direct export copy](https://github.com/elFarto/nvidia-vaapi-driver/blob/443050726fdb30888a2ced1cea1c5d036ea3b15c/src/direct/direct-export-buf.c#L1073)
 
 ### Power-of-two pitch check
 

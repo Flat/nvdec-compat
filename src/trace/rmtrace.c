@@ -7,7 +7,8 @@
  * exactly what libvdpau_nvidia.so asks the kernel for: channel group,
  * channel, VA space, memory, usermode doorbell, NVDEC object, ...
  *
- *   make nvdec_compat
+ *   meson setup build
+ *   meson compile -C build
  *   RMTRACE_OUT=trace.log LD_PRELOAD=$PWD/build/rmtrace.so vdpauinfo
  *   RMTRACE_OUT=trace.log LD_PRELOAD=$PWD/build/rmtrace.so mpv --hwdec=vdpau clip.webm
  *

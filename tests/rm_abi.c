@@ -16,11 +16,7 @@
 #include <ctrl/ctrl2080/ctrl2080gsp.h>
 #include <nv-unix-nvos-params-wrappers.h>
 #include <nvkms-kapi-private.h>
-#if __has_include(<nv_drm_common_ioctl.h>)
-#include <nv_drm_common_ioctl.h>
-#else
-#include <nvidia-drm-ioctl.h>
-#endif
+#include "nv_drm.h"
 
 #define SIZE(t) printf("%-46s %#zx\n", #t, sizeof(t))
 #define FIELD(t, f) printf("%-46s %#zx\n", #t "." #f, offsetof(t, f))

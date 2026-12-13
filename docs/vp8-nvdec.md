@@ -3,7 +3,9 @@
 The compatibility suite generates a moving 640×360 VP8 version 0 IVF stream from `testsrc2` using libvpx. It contains one keyframe and eleven inter frames. GStreamer parses the headers and the NVIDIA kernel driver submits pictures to NVDEC. FFmpeg with libvpx generates the independent NV12 reference. [Fixture generator](../samples/gencompat.sh) · [VP8 bitstream specification](https://www.rfc-editor.org/rfc/rfc6386.html)
 
 ```sh
-make nvdec_compat compat-samples
+meson setup build
+meson compile -C build
+meson compile -C build compat-samples
 ./build/nvdec_compat
 ```
 

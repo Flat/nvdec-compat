@@ -3,7 +3,9 @@
 The compatibility suite decodes two generated 640×360 progressive 8-bit 4:2:0 elementary streams. The Simple Profile fixture has one I-VOP and 11 P-VOPs. The Advanced Simple Profile fixture has two I-VOPs, four P-VOPs and ten B-VOPs. The suite compares the native EGL rendering of every decoded picture in display order. [Fixture generator](../samples/gencompat.sh) · [MPEG-4 Part 2 implementation](../src/decode/mpeg4.c)
 
 ```sh
-make nvdec_compat compat-samples
+meson setup build
+meson compile -C build
+meson compile -C build compat-samples
 ./build/nvdec_compat
 
 # With VDPAU available on the local X display

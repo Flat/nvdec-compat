@@ -3,7 +3,9 @@
 The compatibility suite decodes a generated 640×360 progressive 8-bit 4:2:0 Main Annex B stream. It contains an IDR followed by eleven single-slice P pictures with one active past reference and no display reordering. GStreamer parses the parameter sets and slice headers. The Linux NVIDIA kernel driver submits the compressed pictures to NVDEC without CUVID or VDPAU. The suite independently decodes the same fixture with FFmpeg and compares the native EGL output for every frame.
 
 ```sh
-make nvdec_compat compat-samples
+meson setup build
+meson compile -C build
+meson compile -C build compat-samples
 ./build/nvdec_compat
 ```
 

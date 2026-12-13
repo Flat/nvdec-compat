@@ -118,7 +118,7 @@ def main():
     args = parser.parse_args()
     build = Path(__file__).resolve().parent
     if not (build / "rmtrace.so").is_file():
-        parser.error("run make nvdec_compat and use the script beside rmtrace.so")
+        parser.error("run meson compile -C build and use the script beside rmtrace.so")
     if args.minor is not None and not 0 <= args.minor <= 0xffffffff:
         parser.error("invalid GPU minor")
     if not shutil.which(args.client):
@@ -126,7 +126,7 @@ def main():
     videos = args.videos or sorted(p for p in args.samples.iterdir()
                                    if p.is_file() and p.suffix.lower() in VIDEO_SUFFIXES)
     if not videos:
-        parser.error("no videos found, provide files or run make compat-samples")
+        parser.error("no videos found, provide files or run meson compile -C build compat-samples")
     for video in videos:
         if not video.is_file():
             parser.error(f"not a local video file: {video}")

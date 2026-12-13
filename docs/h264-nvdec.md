@@ -3,7 +3,9 @@
 The compatibility suite decodes a 640×360 progressive 8-bit 4:2:0 Constrained Baseline Annex B stream with one slice per picture, picture order count type 2 and one short-term reference. The stream has one IDR followed by eleven P pictures, so it displays in decode order. GStreamer parses the SPS, PPS and slice headers. The application submits the compressed slices to NVDEC through RM. FFmpeg supplies an NV12 reference using its software decoder by default or VDPAU with the option below.
 
 ```sh
-make nvdec_compat compat-samples
+meson setup build
+meson compile -C build
+meson compile -C build compat-samples
 ./build/nvdec_compat
 ```
 

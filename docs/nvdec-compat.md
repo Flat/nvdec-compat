@@ -1,15 +1,25 @@
 # NVDEC compatibility report
 
-From the repository root on Linux x86-64, build with a C compiler, `pkg-config`, EGL, GLES, libdrm, SDL2, VDPAU and GStreamer codecparser development headers, and the NVIDIA source/header checkouts. FFmpeg with MPEG-2, libx264, libx265, libaom, SVT-AV1, dav1d and libvpx generates the test streams and references.
+From the repository root on Linux x86-64, build with Meson 1.3 or later, Ninja, Python 3, a GNU C23-capable compiler, `pkg-config`, EGL, GLES, libdrm, SDL2, VDPAU and GStreamer codecparser development headers, and the NVIDIA source/header checkouts. FFmpeg with MPEG-2, libx264, libx265, libaom, SVT-AV1, dav1d and libvpx generates the test streams and references.
 
 ```sh
-make nvdec_compat
-make compat-samples
-make compat-vc1-sample
+./fetch-nvidia.sh
+meson setup build
+meson compile -C build
+meson test -C build --print-errorlogs
+meson compile -C build compat-samples
 ./build/nvdec_compat
 ```
 
-`OPEN_GPU_DOC` and `OPEN_GPU_KERNEL_MODULES` are Make variables that set the compiler's NVIDIA header search paths. For example, use `make nvdec_compat OPEN_GPU_DOC=/path/to/open-gpu-doc OPEN_GPU_KERNEL_MODULES=/path/to/open-gpu-kernel-modules`. The NVIDIA DRM ioctl definitions are taken from the local `nvidia-vaapi-driver/nvidia-include` checkout.
+Run `meson setup` once per build directory. The default build produces `nvdec_compat`, `rmtrace.so` and `trace-vdpau`. The tests exercise RM profile selection, print the RM ABI sizes and check the trace launcher without using a GPU. Run `meson compile -C build --clean` to clean build products.
+
+[`fetch-nvidia.sh`](../fetch-nvidia.sh) clones the latest commit from each default branch into `open-gpu-doc` and `open-gpu-kernel-modules` in the repository root. It skips existing directories containing the expected headers. To use checkouts elsewhere, skip the script and pass their paths at setup time.
+
+```sh
+meson setup build -Dopen_gpu_doc=/path/to/open-gpu-doc -Dopen_gpu_kernel_modules=/path/to/open-gpu-kernel-modules
+```
+
+The build reads DRM ioctl definitions from `kernel-open/nvidia-drm` and NVKMS layouts from `src/nvidia-modeset` in the selected kernel module checkout. The [DRM header selector](../src/nv_drm.h) handles both `nv_drm_common_ioctl.h` and the older `nvidia-drm-ioctl.h`. The NVIDIA header includes `<drm/drm.h>` from the Linux userspace headers.
 
 Copy the report from stdout into the issue. Use `--info-only` to collect inventory without submitting GPU tests, `--minor N` to choose one NVIDIA card, or `--samples DIR` to use another fixture directory. The report prints the kernel release, loaded NVIDIA driver and available GSP firmware version, GPU name and PCI IDs, architecture and revision, RM classes and engine IDs, and the raw NVDEC capability bytes per instance.
 
@@ -70,8 +80,8 @@ pictures. The comparison measures rendered colors.
 
 ## Capture a VDPAU trace
 
-Run the Python 3 script installed alongside `rmtrace.so` and `nvdec_compat` by
-`make nvdec_compat`. It replaces the previous single-file `--trace-vdpau`
+Run the Python 3 script generated alongside `rmtrace.so` and `nvdec_compat` by
+`meson compile -C build`. It replaces the previous single-file `--trace-vdpau`
 option. Use an NVIDIA X11 display and an existing VDPAU-capable FFmpeg or
 mpv. The selected display determines the VDPAU device. `--minor` filters
 only the report. The capture runs independently of the direct decoder allowlist.
@@ -156,9 +166,9 @@ For exact MPEG-1, MPEG-2, MPEG-4 Part 2, H.264, HEVC, VC-1 and VP9 Profile 0 com
 ./build/nvdec_compat --vdpau-reference
 ```
 
-`make compat-samples` generates the synthetic fixtures from FFmpeg’s `testsrc2` source, including the three AV1 keyframes and all VP9 fixtures. The 8-bit keyframe uses cropped and tiled frames to exercise IntraBC. To generate the same set directly, run `./samples/gencompat.sh --av1-variants`.
+`meson compile -C build compat-samples` generates the synthetic fixtures from FFmpeg’s `testsrc2` source, including the three AV1 keyframes and all VP9 fixtures. The 8-bit keyframe uses cropped and tiled frames to exercise IntraBC. To generate the same set directly, run `./samples/gencompat.sh --av1-variants`.
 
-The separate `make compat-vc1-sample` target prepares the VC-1 fixture from FFmpeg FATE using curl and SHA-256 verification. If that fixture exists, `gencompat.sh --vdpau` includes it. Use `sh samples/genvc1.sh --vdpau` to generate just the VC-1 fixture and its two references. [VC-1 sample details](vc1-nvdec.md)
+The same command prepares the VC-1 fixture from FFmpeg FATE using curl and SHA-256 verification. Set `VC1_FATE_SAMPLE` to the absolute path of a local `SA00050.vc1` to skip the download. `gencompat.sh --vdpau` also generates the VC-1 hardware reference. Use `sh samples/genvc1.sh --vdpau` to generate just the VC-1 fixture and its two references. [VC-1 sample details](vc1-nvdec.md)
 
 IVF stores compressed AV1, VP8 and VP9 packets and their timestamps. The generated `.ts`, `.h264`, `.hevc`, `.vc1`, `.m4v` and `.ivf` streams and the `.raw`, `.nv12`, `.p010` and `.p012` pixel references are ignored by Git. Old `.setup` files are firmware descriptor captures from earlier experiments. The suite builds its own descriptors at runtime.
 
@@ -170,4 +180,4 @@ See the [codec feature coverage matrix](nvdec-codec-coverage.md) for the publish
 
 The inventory and report are in [report.c](../src/report.c), the typed ioctl layer in [rm.c](../src/rm.c), and channel submission in [channel.c](../src/channel.c). The codec cases live in [mpeg2.c](../src/decode/mpeg2.c) and [av1.c](../src/decode/av1.c), with shared NV12 comparison in [codec.c](../src/decode/codec.c). [dmabuf.c](../src/dmabuf.c) handles DRM export and EGL import.
 
-The [batch script](../src/trace/trace-vdpau.py) and [preload tracer](../src/trace/rmtrace.c) live in `src/trace`. Use `BUILD_DIR` to override the default build directory.
+The [batch script](../src/trace/trace-vdpau.py) and [preload tracer](../src/trace/rmtrace.c) live in `src/trace`. If you configured a different Meson build directory, pass it to the fixture generator with `BUILD_DIR=out ./samples/gencompat.sh --vdpau`. It builds `mpeg1_vdpau_ref` on demand.

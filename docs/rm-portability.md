@@ -217,7 +217,7 @@ nothing about the decoder's firmware descriptor layout.
    capability, descriptor and layout selection outside RM. Do not reuse the
    Blackwell codec suite merely because a channel is working.
 
-Run the CPU checks with `make check-rm-profile`. Compare the header snapshots
+After `meson setup build`, run the CPU checks with `meson test -C build check-rm-profile`. Compare the header snapshots
 without changing the active NVIDIA checkout as follows.
 
 ```sh
@@ -225,11 +225,15 @@ mkdir -p build/abi
 for tag in 580.196.11 615.78.08; do
     dir=build/abi/$tag
     mkdir -p "$dir"
+    git -C open-gpu-kernel-modules rev-parse --verify --quiet "refs/tags/$tag" >/dev/null ||
+        git -C open-gpu-kernel-modules fetch --depth 1 origin tag "$tag"
     git -C open-gpu-kernel-modules archive "$tag" src/common/sdk/nvidia/inc \
         kernel-open/common/inc src/nvidia/arch/nvalloc/unix/include \
         src/common/unix/common/inc src/nvidia-modeset/kapi/interface \
-        kernel-open/nvidia-drm | tar -x -C "$dir"
-    make -s rm-abi OPEN_GPU_KERNEL_MODULES="$dir" BUILD_DIR="$dir" > "$dir.txt"
+        src/nvidia-modeset/interface kernel-open/nvidia-drm | tar -x -C "$dir"
+    meson setup "$dir-build" -Dopen_gpu_kernel_modules="$dir"
+    meson compile -C "$dir-build" rm-abi
+    "$dir-build/rm-abi" > "$dir.txt"
 done
 diff -u build/abi/580.196.11.txt build/abi/615.78.08.txt
 ```
@@ -238,7 +242,7 @@ Build the app with the normal modern headers. The older checkout above is
 only for the ABI probe. On a GTX 1060 the following command captures the vendor path.
 
 ```sh
-make nvdec_compat
+meson compile -C build
 ./build/trace-vdpau -o gtx1060-r580.tar.gz samples/compat/mpeg2-ipb.ts samples/compat/h264-ip.h264
 ```
 

@@ -128,9 +128,9 @@ Keep the setup, stream and GPU-address methods unchanged. The two plane methods 
 
 The preview allocates each NVDEC surface as class `NV01_MEMORY_LOCAL_USER` in VRAM. The 640×360 layout uses `0x5a000` bytes, with the allocation rounded up to `0x60000` for the 64 KiB-aligned DRM import. Each RM allocation is mapped into the decoder's GPU VA and exported through NVIDIA DRM:
 
-1. Match the render node to the selected RM GPU's PCI address. Query NVIDIA DRM with `DRM_IOCTL_NVIDIA_GET_DEV_INFO_575`. Require `supports_alloc` and a matching GPU ID. Read the sector layout, page-kind generation and generic page kind for the modifier.
+1. Match the render node to the selected RM GPU's PCI address. Query NVIDIA DRM with `DRM_IOCTL_NVIDIA_GET_DEV_INFO`. Require `supports_alloc` and a matching GPU ID. Read the sector layout, page-kind generation and generic page kind for the modifier.
 2. Attach the GPU ID to a fresh NVIDIA control fd with `ATTACH_GPUS_TO_FD`. Export the existing RM memory object to that fd using [the root Unix export control](rm-kernel-api.md#sharing-a-vram-object-with-drm).
-3. Import that handle into NVIDIA DRM with `DRM_IOCTL_NVIDIA_GEM_IMPORT_NVKMS_MEMORY`, using 10 GOBs per row and two GOBs per block in Y. Set `mem_size=0x60000`. Use block-linear `surfaceParams`, `pitchInBlocks=10`, `log2GobsPerBlock.y=1`, and the exported RM fd as `memFd` in `NvKmsKapiPrivImportMemoryParams`. Export the GEM handle with `DRM_IOCTL_PRIME_HANDLE_TO_FD`, close the GEM handle after PRIME export, and keep the RM export fd and PRIME fd through preview teardown. [NVIDIA DRM ioctl ABI](../nvidia-vaapi-driver/nvidia-include/nvidia-drm-ioctl.h) · [NvKms import layout](../open-gpu-kernel-modules/src/nvidia-modeset/kapi/interface/nvkms-kapi-private.h)
+3. Import that handle into NVIDIA DRM with `DRM_IOCTL_NVIDIA_GEM_IMPORT_NVKMS_MEMORY`, using 10 GOBs per row and two GOBs per block in Y. Set `mem_size=0x60000`. Use block-linear `surfaceParams`, `pitchInBlocks=10`, `log2GobsPerBlock.y=1`, and the exported RM fd as `memFd` in `NvKmsKapiPrivImportMemoryParams`. Export the GEM handle with `DRM_IOCTL_PRIME_HANDLE_TO_FD`, close the GEM handle after PRIME export, and keep the RM export fd and PRIME fd through preview teardown. [NVIDIA DRM ioctl ABI](../open-gpu-kernel-modules/kernel-open/nvidia-drm/nv_drm_common_ioctl.h) · [NvKms import layout](../open-gpu-kernel-modules/src/nvidia-modeset/kapi/interface/nvkms-kapi-private.h)
 
 These operations create handles for the original VRAM allocation. EGL imports one DMA-BUF fd per picture using the following layout:
 
@@ -149,26 +149,17 @@ A separate Vulkan Video capability query on this card reports that H.264 Main pr
 
 ## Present decoded frames through DMA-BUF
 
-Build the X11/EGL preview with the development packages for `egl`, `glesv2`, `x11`, and `libdrm`, and the NVIDIA ABI headers from the existing `nvidia-vaapi-driver` and `open-gpu-kernel-modules` checkouts. Run it on an X display whose EGL implementation advertises the block-linear NV12 modifier above, with access to the matching NVIDIA DRM render node. The preview targets the recent NVIDIA DRM device-info ABI used by the tested 615.78.08 driver.
+The [compatibility application](nvdec-compat.md) imports the three decode surfaces into EGL and compares frames in display order. Build it with the NVIDIA headers and run the MPEG-2 checks as part of the full suite.
 
 ```sh
-mkdir -p build
-cc -std=gnu11 -O2 -DNVDEC_PREVIEW -Iopen-gpu-doc \
-    -Iopen-gpu-kernel-modules/src/common/sdk/nvidia/inc \
-    -Iopen-gpu-kernel-modules/kernel-open/common/inc \
-    -Iopen-gpu-kernel-modules/src/common/unix/common/inc \
-    -Invidia-vaapi-driver/nvidia-include \
-    $(pkg-config --cflags egl glesv2 x11 libdrm) \
-    nvdec_stagea.c src/decode/mpeg2_ts.c nv12_display.c \
-    $(pkg-config --libs egl glesv2 x11 libdrm) -o build/nvdec_preview
-./build/nvdec_preview --display
-./build/nvdec_preview --display --input samples/testsrc2_mpeg2.ts
-./build/nvdec_preview --display --verify reference.nv12
+./fetch-nvidia.sh
+meson setup build
+meson compile -C build
+meson compile -C build compat-samples
+./build/nvdec_compat
 ```
 
-The preview imports each of the three DMA-BUFs once and draws directly from the selected surface. No decoded image is CPU-mapped, staged, or copied into a second image. NVDEC completion gates GL sampling. A GL fence per surface gates NVDEC overwrite. Read-only uses as references do not wait on presentation. The preview paces the bundled streams at 30 fps.
-
-`--verify` uploads only the independent linear VDPAU reference and reads both GLES renders back for comparison. Normal playback performs neither operation. Use the headless `--mpeg2` command separately for a raw file dump.
+The original standalone X11 preview used a GL fence per surface to gate NVDEC overwrite and paced playback at 30 fps. The current offscreen comparison reads the rendered differences back before surface reuse.
 
 An independent RM surface-info query reported the video-memory aperture for all three allocations. The ordinary playback trace showed GPU VA mappings for the three decode surfaces and no CPU mappings for them. The VRAM-backed direct preview matched VDPAU RGBA pixel for pixel for the 300-frame SMPTE sample, the 36-frame I/P/B variant, and all 120 frames of the new moving fixture. The moving stream contains 9 I-, 32 P-, and 79 B-pictures, and its 120 VDPAU reference frames are distinct. Its separate packed NV12 file dump also matched VDPAU byte for byte.
 
@@ -210,7 +201,7 @@ gdb --args ffmpeg -nostdin -hide_banner -v error \
     -c:v mpeg2_cuvid -i samples/smptebars_mpeg2.ts -an -frames:v 5 -f null -
 ```
 
-The local `nvidia-vaapi-driver` requests one CUVID output slot, maps a decoded picture, copies the planes from the mapped CUDA pointer into its separately exported backing image, and unmaps the CUVID output. The direct backend keeps a backing image attached to each VA surface it resolves, so this implementation can retain both a native decode picture and an exported representation of the same frame. That overlap comes from its resolve and surface lifetime policy. CUVID's single reusable intermediate adds one surface rather than a second decode pool. [VA resolve loop](../nvidia-vaapi-driver/src/vabackend.c#L840) · [Direct backing image and copy](../nvidia-vaapi-driver/src/direct/direct-export-buf.c#L1073)
+The `nvidia-vaapi-driver` implementation requests one CUVID output slot, maps a decoded picture, copies the planes from the mapped CUDA pointer into its separately exported backing image, and unmaps the CUVID output. The direct backend keeps a backing image attached to each VA surface it resolves, so this implementation can retain both a native decode picture and an exported representation of the same frame. That overlap comes from its resolve and surface lifetime policy. CUVID's single reusable intermediate adds one surface rather than a second decode pool. [VA resolve loop](https://github.com/elFarto/nvidia-vaapi-driver/blob/443050726fdb30888a2ced1cea1c5d036ea3b15c/src/vabackend.c#L840) · [Direct backing image and copy](https://github.com/elFarto/nvidia-vaapi-driver/blob/443050726fdb30888a2ced1cea1c5d036ea3b15c/src/direct/direct-export-buf.c#L1073)
 
 The kernel-only preview avoids the mapped CUVID intermediate and presents the native decode surface itself. An asynchronous consumer can retain that shared surface across decode and presentation. Where an incompatible output layout requires a copy, the two pools have independent lifetimes:
 

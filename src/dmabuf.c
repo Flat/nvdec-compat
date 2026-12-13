@@ -11,7 +11,7 @@
 #include <EGL/eglext.h>
 #include <drm_fourcc.h>
 #include <xf86drm.h>
-#include <nvidia-drm-ioctl.h>
+#include "nv_drm.h"
 #include <nvkms-kapi-private.h>
 #include <ctrl/ctrl0000/ctrl0000unix.h>
 #include <class/cl0040.h>
@@ -117,9 +117,9 @@ int dmabuf_open_device(const struct rm_device *rm, uint64_t *modifier)
     int drm = open_render_node(&rm->card.pci_info);
     if (drm < 0)
         return drm;
-    struct drm_nvidia_get_dev_info_params_575 info = {0};
+    struct drm_nvidia_get_dev_info_params info = {0};
     int rc = 0;
-    if (drmIoctl(drm, DRM_IOCTL_NVIDIA_GET_DEV_INFO_575, &info))
+    if (drmIoctl(drm, DRM_IOCTL_NVIDIA_GET_DEV_INFO, &info))
         rc = -errno;
     else if (info.gpu_id != rm->card.gpu_id)
         rc = -ENODEV;

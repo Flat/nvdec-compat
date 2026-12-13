@@ -1,0 +1,4 @@
+option('open_gpu_doc', type: 'string', value: 'open-gpu-doc',
+       description: 'Path to NVIDIA open-gpu-doc')
+option('open_gpu_kernel_modules', type: 'string', value: 'open-gpu-kernel-modules',
+       description: 'Path to NVIDIA open-gpu-kernel-modules')

@@ -55,6 +55,8 @@
 /samples/compat/*.setup
 
 /build/
+/open-gpu-doc/
+/open-gpu-kernel-modules/
 /.idea/inspectionProfiles/Project_Default.xml
 /.idea/.gitignore
 /.idea/editor.xml

@@ -3,7 +3,8 @@
 The compatibility suite generates a 36-frame, 640×360 MPEG-1 transport stream from `testsrc2`. The fixture has four I pictures, nine P pictures and 23 B pictures. Its MPEG-1 path shares the MPEG-2 transport reader, default quantization matrices, slice table, NVDEC submission and reference scheduling. [Fixture generator](../samples/gencompat.sh) · [Shared decoder](../src/decode/mpeg2.c)
 
 ```sh
-make nvdec_compat
+meson setup build
+meson compile -C build
 ./samples/gencompat.sh --av1-variants --vdpau
 ./build/nvdec_compat --vdpau-reference
 ```

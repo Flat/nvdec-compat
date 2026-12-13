@@ -3,7 +3,9 @@
 The compatibility suite decodes the first 12 displayed pictures of the FFmpeg FATE `SA00050.vc1` sample. It is a 320×240 progressive 8-bit 4:2:0 Advanced Profile elementary stream. The fixture has one I picture, six coded P pictures and five skipped pictures. The suite compares each native EGL render against FFmpeg's software-decoded NV12 reference by default or a VDPAU download with `--vdpau-reference`. [FFmpeg FATE VC-1 samples](https://fate-suite.ffmpeg.org/vc1/)
 
 ```sh
-make nvdec_compat compat-vc1-sample
+meson setup build
+meson compile -C build
+meson compile -C build compat-samples
 ./build/nvdec_compat
 ```
 

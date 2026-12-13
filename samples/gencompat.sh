@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
-dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/compat
+samples=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+dir=$samples/compat
 mkdir -p "$dir"
 ffmpeg=${FFMPEG:-ffmpeg}
 vdpau=false
@@ -12,6 +13,13 @@ for option in "$@"; do
         *) echo "Usage: $0 [--vdpau] [--av1-variants]" >&2; exit 2 ;;
     esac
 done
+
+# Verify the external VC-1 sample before spending time encoding the other videos.
+if "$vdpau"; then
+    sh "$samples/genvc1.sh" --vdpau
+else
+    sh "$samples/genvc1.sh"
+fi
 
 vdpau_reference() {
     "$ffmpeg" -v error -nostdin -y -hwaccel vdpau -hwaccel_output_format vdpau \
@@ -32,7 +40,7 @@ mpeg12() {
         if [ "$codec" = mpeg1video ]; then
             (
                 cd "$dir/../.."
-                make mpeg1_vdpau_ref
+                meson compile -C "${BUILD_DIR:-build}" mpeg1_vdpau_ref
                 "${BUILD_DIR:-build}/mpeg1_vdpau_ref" "$dir/$name.ts" "$dir/$name.vdpau.nv12"
             )
         else
@@ -84,10 +92,6 @@ fi
     -pix_fmt nv12 -fps_mode passthrough -f rawvideo "$dir/hevc-ip.nv12"
 if "$vdpau"; then
     vdpau_reference hevc-ip hevc
-    # The FATE sample is optional and is prepared separately by genvc1.sh.
-    if [ -f "$dir/vc1-ip.vc1" ]; then
-        vdpau_reference vc1-ip vc1
-    fi
 fi
 
 # One VP8 keyframe followed by visible inter frames with one token partition.
