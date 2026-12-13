@@ -19,7 +19,7 @@ struct decode_result {
     unsigned vp9_segment_writes, vp9_segment_reuses, vp9_segment_temporal;
     unsigned vp9_tile_grid_displays;
     unsigned types[4];
-    unsigned display_imports;
+    unsigned display_imports, display_copies;
     uint64_t display_native_modifier;
     unsigned max_delta;
     uint64_t different;
@@ -32,7 +32,7 @@ int compare_tiled_420(FILE *reference, const void *surface, unsigned bytes_per_s
 int compare_tiled_420_4row_gob(FILE *reference, const void *surface, unsigned bytes_per_sample,
                               struct decode_result *result);
 int mpeg2_test(struct channel *c, const char *dir, const char *sample, const char *reference,
-               bool mpeg1, struct decode_result *result);
+               bool mpeg1, const char *peer, struct decode_result *result);
 int mpeg4_test(struct channel *channel, const char *dir, const char *sample, const char *reference,
                bool expect_b, struct decode_result *result);
 int vc1_test(struct channel *channel, const char *dir, const char *sample, const char *reference,

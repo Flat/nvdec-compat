@@ -31,7 +31,7 @@ struct nvdec_config {
 };
 
 struct rm_profile {
-    NvU32 fifo, usermode, decoder, engine;
+    NvU32 fifo, usermode, decoder, engine, copy_class;
     struct nvdec_config video;
     enum rm_suite suite;
 };

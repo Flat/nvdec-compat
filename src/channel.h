@@ -24,6 +24,7 @@ enum {
 
 struct channel {
     const struct rm_device *rm;
+    const struct rm_profile *profile;
     struct nvdec_config video;
     const char *step;
     rm_mapping usermode, userd, pb, fence, errnote;
@@ -32,6 +33,9 @@ struct channel {
 };
 
 int channel_open(struct channel *c, const struct rm_device *rm, const struct rm_profile *profile);
+int channel_open_copy(struct channel *c, const struct channel *decoder);
+int channel_detile(struct channel *c, uint64_t src, uint64_t dst, unsigned pitch,
+                   unsigned rows, uint32_t serial);
 void channel_close(struct channel *c);
 int channel_submit(struct channel *c, const uint32_t *words, size_t count);
 /* Serial suite. Append a decoder release and wait before the next picture. */

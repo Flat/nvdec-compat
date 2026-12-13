@@ -8,6 +8,7 @@
 #include <GLES3/gl3.h>
 #include <GLES2/gl2ext.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -27,7 +28,10 @@ struct dmabuf_display {
     PFNEGLDESTROYIMAGEKHRPROC destroy_image;
     PFNGLEGLIMAGETARGETTEXTURE2DOESPROC bind_image;
     GLuint program;
-    int drm;
+    int drm, consumer;
+    const uint64_t *src;
+    struct channel copy;
+    uint64_t linear_va;
     bool native, show_mismatch;
     uint64_t modifier;
     unsigned width, height, pitch, uv_offset, depth, count;
@@ -38,7 +42,7 @@ struct dmabuf_display {
     struct display_image pictures[];
 };
 
-enum { RAW_PITCH = 1024, H_DISPLAY_REFERENCE = 0xd0 };
+enum { RAW_PITCH = 1024, H_DISPLAY_REFERENCE = 0xd0, H_LINEAR };
 
 static GLuint shader(GLenum type, const char *source)
 {
@@ -209,6 +213,7 @@ void dmabuf_display_close(struct dmabuf_display *d)
     for (unsigned i = 0; i < d->count; ++i)
         close_image(d, &d->pictures[i]);
     close_image(d, &d->reference);
+    channel_close(&d->copy);
     if (d->reference_memory.base)
         munmap(d->reference_memory.base, d->reference_memory.maplen);
     if (d->egl != EGL_NO_DISPLAY) {
@@ -223,6 +228,8 @@ void dmabuf_display_close(struct dmabuf_display *d)
     }
     if (d->drm >= 0)
         close(d->drm);
+    if (d->consumer >= 0)
+        close(d->consumer);
     free(d->rgba);
     free(d);
 }
@@ -246,7 +253,7 @@ static int open_reference(struct dmabuf_display *d)
 
 static int open_renderer(struct dmabuf_display *d)
 {
-    d->egl = dmabuf_open_egl(d->drm);
+    d->egl = dmabuf_open_egl(d->consumer >= 0 ? d->consumer : d->drm);
     if (d->egl == EGL_NO_DISPLAY)
         return -ENODEV;
     d->create_image = (void *)eglGetProcAddress("eglCreateImageKHR");
@@ -286,6 +293,8 @@ static int open_renderer(struct dmabuf_display *d)
     if (d->context == EGL_NO_CONTEXT || d->pbuffer == EGL_NO_SURFACE ||
         !eglMakeCurrent(d->egl, d->pbuffer, d->pbuffer, d->context))
         return -EIO;
+    if (d->src)
+        printf("  peer renderer=%s\n", glGetString(GL_RENDERER));
     d->program = display_program(d->native);
     if (!d->program)
         return -EIO;
@@ -302,17 +311,27 @@ static int open_renderer(struct dmabuf_display *d)
     return open_reference(d);
 }
 
-int dmabuf_display_open(struct dmabuf_display **out, struct channel *channel,
+static int display_open(struct dmabuf_display **out, struct channel *channel,
                         unsigned width, unsigned height, unsigned uv_offset,
                         unsigned depth, unsigned surfaces, size_t surface_bytes,
-                        uint64_t *native_modifier, bool native, bool show_mismatch)
+                        uint64_t *native_modifier, bool native, bool show_mismatch,
+                        const char *node, const uint64_t *va)
 {
     if (!width || !height || (width & 1) || (height & 1) || !surface_bytes || surface_bytes % RAW_PITCH)
         return -EINVAL;
     struct dmabuf_display *d = calloc(1, sizeof *d + surfaces * sizeof *d->pictures);
     if (!d)
         return -ENOMEM;
-    d->drm = -1;
+    d->drm = d->consumer = -1;
+    d->src = va;
+    if (node) {
+        d->consumer = open(node, O_RDWR | O_CLOEXEC);
+        if (d->consumer < 0) {
+            int error = -errno;
+            free(d);
+            return error;
+        }
+    }
     d->native = native;
     d->show_mismatch = show_mismatch;
     d->channel = channel;
@@ -335,7 +354,7 @@ int dmabuf_display_open(struct dmabuf_display **out, struct channel *channel,
         if (d->drm < 0)
             rc = d->drm;
         else {
-            d->modifier = *native_modifier;
+            d->modifier = node ? DRM_FORMAT_MOD_LINEAR : *native_modifier;
             rc = open_renderer(d);
         }
     }
@@ -345,6 +364,23 @@ int dmabuf_display_open(struct dmabuf_display **out, struct channel *channel,
     }
     *out = d;
     return 0;
+}
+
+int dmabuf_display_open(struct dmabuf_display **out, struct channel *channel,
+                        unsigned width, unsigned height, unsigned uv_offset,
+                        unsigned depth, unsigned surfaces, size_t surface_bytes,
+                        uint64_t *native_modifier, bool native, bool show_mismatch)
+{
+    return display_open(out, channel, width, height, uv_offset, depth, surfaces, surface_bytes,
+                        native_modifier, native, show_mismatch, NULL, NULL);
+}
+
+int dmabuf_display_open_peer(struct dmabuf_display **out, struct channel *channel,
+                             const char *node, const uint64_t *va, unsigned surfaces,
+                             size_t surface_bytes, uint64_t *native_modifier)
+{
+    return display_open(out, channel, TEST_WIDTH, TEST_HEIGHT, TEST_UV_OFFSET, 8, surfaces,
+                        surface_bytes, native_modifier, true, false, node, va);
 }
 
 static int show_mismatched_frame(struct dmabuf_display *d, unsigned frame)
@@ -411,24 +447,58 @@ static int show_mismatched_frame(struct dmabuf_display *d, unsigned frame)
     return rc;
 }
 
+static int open_copy_target(struct dmabuf_display *d, struct decode_result *result)
+{
+    result->step = "open copy channel";
+    int rc = channel_open_copy(&d->copy, d->channel);
+    if (rc) {
+        if (d->copy.step)
+            result->step = d->copy.step;
+        return rc;
+    }
+    result->step = "allocate linear copy target";
+    rc = channel_sysmem(d->channel, H_LINEAR, d->surface_bytes, NULL);
+    if (!rc)
+        rc = channel_map(d->channel, H_LINEAR, d->surface_bytes, DMA_4KB | DMA_COHERENT,
+                         &d->linear_va);
+    return rc ? rc : channel_invalidate(d->channel);
+}
+
 int dmabuf_display_compare(struct dmabuf_display *d, unsigned index, NvHandle handle,
                            FILE *reference, struct decode_result *result)
 {
     if (index >= d->count)
         return -EINVAL;
-    struct display_image *image = &d->pictures[index];
+    struct display_image *image = &d->pictures[d->src ? 0 : index];
     int rc = 0;
     if (image->image == EGL_NO_IMAGE_KHR) {
+        if (d->src) {
+            rc = open_copy_target(d, result);
+            if (rc)
+                return rc;
+            handle = H_LINEAR;
+        }
         result->step = "export reconstruction and import in EGL";
         /* The diagnostic R8 view uses a byte pitch. Native EGL uses the actual plane pitch. */
         rc = dmabuf_export_kms(d->channel->rm, d->drm, handle, d->surface_bytes,
-                                d->native ? d->pitch : RAW_PITCH, d->native,
+                                d->native ? d->pitch : RAW_PITCH, d->native && !d->src,
                                 &image->export_fd, &image->prime_fd);
         if (!rc)
             rc = import_image(d, image, d->surface_bytes);
         if (rc)
             return rc;
         ++result->display_imports;
+    }
+    if (d->src) {
+        result->step = "detile NV12 into system memory";
+        /* Both planes have the same pitch and two-GOB block height. The UV
+         * offset is a block-row boundary, so one launch spans padded Y and UV.
+         * The previous comparison's glReadPixels completed before reuse. */
+        rc = channel_detile(&d->copy, d->src[index], d->linear_va, d->pitch,
+                            d->uv_offset / d->pitch + d->height / 2, result->display_copies + 1);
+        if (rc)
+            return rc;
+        ++result->display_copies;
     }
     result->step = "compare DMA-BUF rendering";
     uint8_t *linear = d->reference_memory.ptr;

@@ -42,7 +42,7 @@ static unsigned required_suite(const struct codec_case *test)
 
 static int run_codec(const nv_ioctl_card_info_t *card, unsigned branch, const struct rm_profile *profile,
                      const char *dir,
-                     const struct codec_case *test, bool vdpau, bool vp9_display, enum vp9_native_mode native_mode, bool show_mismatch)
+                     const struct codec_case *test, bool vdpau, bool vp9_display, enum vp9_native_mode native_mode, bool show_mismatch, const char *peer)
 {
     struct rm_device rm;
     int rc = rm_open(&rm, card, branch);
@@ -107,11 +107,11 @@ static int run_codec(const nv_ioctl_card_info_t *card, unsigned branch, const st
                           test->depth, vp9_display, native_mode, show_mismatch, &result);
         } else {
             rc = mpeg2_test(&channel, dir, test->sample,
-                            reference, mpeg1, &result);
+                            reference, mpeg1, peer, &result);
         }
         step = result.step;
     }
-    bool skip = !explicit_display && rc == -ENOENT && step && (!strcmp(step, "open fixture") || !strcmp(step, "open AV1 reference") ||
+    bool skip = !peer && !explicit_display && rc == -ENOENT && step && (!strcmp(step, "open fixture") || !strcmp(step, "open AV1 reference") ||
                         !strcmp(step, "prepare AV1 keyframe") || !strcmp(step, "parse transport stream"));
     if (!rc && (display && !limit ? result.different != 0 : result.max_delta > limit)) {
         rc = -EILSEQ;
@@ -166,6 +166,10 @@ static int run_codec(const nv_ioctl_card_info_t *card, unsigned branch, const st
         rc = -EINVAL;
         step = "verify multiple VP9 tile rows and columns on every display";
     }
+    if (!rc && peer && (result.display_imports != 1 || result.display_copies != result.frames)) {
+        rc = -EIO;
+        step = "verify one linear import and one copy per display";
+    }
     printf("  %-20s %s", test->name, skip ? "SKIP" : rc ? "FAIL" : "PASS");
     if (result.frames) {
         printf(" ref=%s frames=%u", test->vdpau_ref && vdpau ? "vdpau" : av1 ? "dav1d" : (vp8 || vp9) ? "libvpx" : "ffmpeg", result.frames);
@@ -206,7 +210,10 @@ static int run_codec(const nv_ioctl_card_info_t *card, unsigned branch, const st
                    result.vp9_segment_reuses, result.vp9_segment_temporal);
         if (test->coverage == VP9_TILE_GRID)
             printf(" tile-grid-displays=%u", result.vp9_tile_grid_displays);
-        if (display)
+        if (peer)
+            printf(" egl-imports=%u view=NV12 copies=%u modifier=0x%016" PRIx64 " source-modifier=0x%016" PRIx64,
+                   result.display_imports, result.display_copies, UINT64_C(0), result.display_native_modifier);
+        else if (display)
             printf(" egl-imports=%u view=%s modifier=0x%016" PRIx64 " kms-modifier=0x%016" PRIx64,
                    result.display_imports, (native_display || direct_display) ? "native-YUV" : "R8:linear",
                    (native_display || direct_display) ? result.display_native_modifier : UINT64_C(0), result.display_native_modifier);
@@ -230,11 +237,11 @@ static int run_codec(const nv_ioctl_card_info_t *card, unsigned branch, const st
 
 static void usage(const char *app)
 {
-    printf("Usage: %s [--info-only] [--samples DIR] [--minor N] [--vdpau-reference] [--vp9-display | --vp9-native-display | --vp9-native-zero-header | --vp9-native-omit-header | --vp9-native-host | --vp9-show-mismatch]\n", app);
+    printf("Usage: %s [--info-only] [--interop RENDER_NODE] [--samples DIR] [--minor N] [--vdpau-reference] [--vp9-display | --vp9-native-display | --vp9-native-zero-header | --vp9-native-omit-header | --vp9-native-host | --vp9-show-mismatch]\n", app);
 }
 
 struct report_options {
-    const char *dir;
+    const char *dir, *peer;
     bool info_only, vdpau, vp9_display, show_mismatch;
     enum vp9_native_mode native_mode;
     long minor;
@@ -288,7 +295,10 @@ static int run_report(const struct report_options *options)
                 printf("  RM fifo=%04x decoder=%04x engine=%#x submission=%s\n",
                        profile.fifo, profile.decoder, profile.engine,
                        !profile.suite ? "unverified" : profile.usermode ? "token" : "GPPut");
-            if (info_only || profile.suite == RM_NO_CODECS) {
+            if (options->peer && !profile.copy_class) {
+                printf("  interop FAIL (no verified copy engine on this profile)\n");
+                ++failures;
+            } else if (info_only || profile.suite == RM_NO_CODECS) {
                 printf("  suite SKIP (%s)\n", info_only ? "info only" : "unverified driver/GPU/classes");
             } else {
                 static const struct codec_case cases[] = {
@@ -322,23 +332,26 @@ static int run_report(const struct report_options *options)
                 };
                 if (profile.suite != RM_FULL_SUITE)
                     printf("  running only codecs verified on this profile\n");
-                if ((profile.suite & RM_TEST_VP9_8) && !(profile.suite & RM_TEST_VP9_HIGH))
+                if (!options->peer && (profile.suite & RM_TEST_VP9_8) && !(profile.suite & RM_TEST_VP9_HIGH))
                     printf("  VP9 Profile 2 SKIP (10/12-bit decode unavailable on this profile)\n");
                 for (size_t j = 0; j < sizeof cases / sizeof *cases; ++j) {
+                    if (options->peer && cases[j].coverage != MPEG2_INTER)
+                        continue;
                     if (!(profile.suite & required_suite(&cases[j])))
                         continue;
                     failures += run_codec(card, branch, &profile, dir, &cases[j], vdpau,
                                           (options->vp9_display || options->native_mode) && cases[j].coverage == VP9_INTER,
-                                          options->native_mode, options->show_mismatch);
+                                          options->native_mode, options->show_mismatch, options->peer);
                 }
-                for (unsigned depth = 8; (profile.suite & RM_TEST_AV1) && depth <= 10; depth += 2) {
+                for (unsigned depth = 8; !options->peer && (profile.suite & RM_TEST_AV1) && depth <= 10; depth += 2) {
                     int plan_rc = av1_check_plan(dir, depth);
                     if (plan_rc)
                         printf("  AV1 %u-bit stream plan %s (%s)\n", depth,
                                plan_rc == -ENOENT ? "SKIP" : "FAIL", rm_error(plan_rc));
                     failures += plan_rc && plan_rc != -ENOENT;
                 }
-                failures += dmabuf_tests(&rm);
+                if (!options->peer)
+                    failures += dmabuf_tests(&rm);
             }
         }
         rm_close(&rm);
@@ -353,6 +366,8 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--info-only"))
             options.info_only = true;
+        else if (!strcmp(argv[i], "--interop") && i + 1 < argc)
+            options.peer = argv[++i];
         else if (!strcmp(argv[i], "--vdpau-reference"))
             options.vdpau = true;
         else if (!strcmp(argv[i], "--vp9-display"))
@@ -385,5 +400,9 @@ int main(int argc, char **argv)
         }
     }
 
+    if (options.peer && (options.info_only || options.vp9_display || options.native_mode)) {
+        usage(argv[0]);
+        return 2;
+    }
     return run_report(&options);
 }

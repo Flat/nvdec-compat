@@ -190,7 +190,9 @@ int rm_sysmem_alloc(int gpu, NvHandle client, NvHandle device, NvHandle mem,
     };
     int rc = rm_ioctl(gpu, NV_ESC_RM_ALLOC_MEMORY, &args, sizeof args);
     if (!rc)
-        rc = args.params.status ? (int)args.params.status : map_fd(fd, 0, size, map);
+        rc = (int)args.params.status;
+    if (!rc && map)
+        rc = map_fd(fd, 0, size, map);
     close(fd);
     return rc;
 }

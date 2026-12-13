@@ -74,7 +74,7 @@ static int submit_mpeg_picture(struct channel *c, uint32_t index, bool mpeg1,
 #define CHECK(expr, label) do { result->step = (label); rc = (expr); if (rc) goto done; } while (0)
 
 int mpeg2_test(struct channel *c, const char *dir, const char *sample, const char *reference,
-               bool mpeg1, struct decode_result *result)
+               bool mpeg1, const char *peer, struct decode_result *result)
 {
     /* Each suite case uses a fresh RM client/channel so handles and fences start clean. */
     rm_mapping picture = {0}, stream = {0};
@@ -107,7 +107,11 @@ int mpeg2_test(struct channel *c, const char *dir, const char *sample, const cha
                           &va[i]), "map MPEG VRAM");
     }
     CHECK(channel_invalidate(c), "invalidate GPU TLB");
-    CHECK(dmabuf_display_open(&display, c, TEST_WIDTH, TEST_HEIGHT, TEST_UV_OFFSET, 8,
+    if (peer)
+        CHECK(dmabuf_display_open_peer(&display, c, peer, va, SURFACE_COUNT, VRAM_SURFACE_BYTES,
+                                       &result->display_native_modifier), "open peer EGL renderer");
+    else
+        CHECK(dmabuf_display_open(&display, c, TEST_WIDTH, TEST_HEIGHT, TEST_UV_OFFSET, 8,
                               SURFACE_COUNT, VRAM_SURFACE_BYTES, &result->display_native_modifier,
                               true, false), "open MPEG EGL renderer");
     const uint32_t init[] = {

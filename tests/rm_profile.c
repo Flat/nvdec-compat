@@ -3,6 +3,7 @@
 #include "rm_channel_580.h"
 #include <assert.h>
 #include <class/clc06f.h>
+#include <classes/dma-copy/clc1b5.h>
 #include <class/clc1b0.h>
 #include <class/clc2b0.h>
 #include <class/clc661.h>
@@ -70,7 +71,13 @@ int main(void)
     assert(!p.video.extra_scratch && !p.video.vp9_firmware_parser);
     assert(p.suite == (RM_TEST_MPEG12 | RM_TEST_H264 | RM_TEST_HEVC | RM_TEST_VP9_8 |
                        RM_TEST_VC1 | RM_TEST_MPEG4));
+    assert(!p.copy_class);
+    gpu.classes.classList[gpu.classes.numClasses++] = PASCAL_DMA_COPY_B;
+    assert(!rm_select_profile(&gpu, "580.196.11").copy_class);
+    gpu.engines.engineList[gpu.engines.engineCount++] = NV2080_ENGINE_TYPE_COPY0;
+    assert(rm_select_profile(&gpu, "580.196.11").copy_class == PASCAL_DMA_COPY_B);
     p = rm_select_profile(&gpu, "580.196.07");
+    assert(!p.copy_class);
     assert(p.fifo && p.suite == RM_NO_CODECS);
     gpu.classes.numClasses = 1;
     assert(!rm_select_profile(&gpu, "580.196.11").fifo);

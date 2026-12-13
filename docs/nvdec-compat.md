@@ -13,6 +13,48 @@ make compat-vc1-sample
 
 Copy the report from stdout into the issue. Use `--info-only` to collect inventory without submitting GPU tests, `--minor N` to choose one NVIDIA card, or `--samples DIR` to use another fixture directory. The report prints the kernel release, loaded NVIDIA driver and available GSP firmware version, GPU name and PCI IDs, architecture and revision, RM classes and engine IDs, and the raw NVDEC capability bytes per instance.
 
+## NVIDIA decode with Intel EGL
+
+Choose the consumer by DRM render node. Check the PCI paths on each machine
+because render node numbers can change. The example uses the Intel node on
+the GP106 test machine. Add `--vdpau-reference` for an exact comparison when
+the two MPEG-2 VDPAU reference files are available.
+
+```sh
+ls -l /dev/dri/by-path/*-render
+./build/nvdec_compat --interop /dev/dri/renderD129 --vdpau-reference
+```
+
+This opt-in mode runs only the two 640×360 MPEG-2 streams. The normal suite
+continues to sample the original NVIDIA surfaces. The copy path requires the
+verified GP106 profile on 580.196.11, class C1B5 and COPY0. The program
+matches the requested node to an EGL device and prints its GL renderer.
+
+On Intel HD Graphics 4600, Mesa advertised linear NV12 and two Intel
+modifiers. A direct import of the GTX 1060 reconstruction with NVIDIA
+modifier `0x03000000004fe011` failed. This does not establish whether Intel
+can access the underlying VRAM independently of the layout.
+
+1. NVDEC writes block-linear NV12 in VRAM. All decoder references stay there.
+2. A second C06F FIFO shares the decoder's GPU address space. Its
+   [Pascal copy engine](../open-gpu-doc/classes/dma-copy/clc1b5.h) reads
+   two-GOB-high blocks and writes pitched system memory. Both planes have
+   640-byte pitch. UV begins at byte `0x3c000` (row 384), on a block boundary.
+   One 640-byte × 564-row launch covers padded luma and 180 chroma rows.
+3. The program exports that RM allocation once through NVKMS and PRIME.
+   Intel imports the same fd for both planes with offsets 0 and `0x3c000`
+   and `DRM_FORMAT_MOD_LINEAR` on each. Neither video buffer is CPU mapped.
+4. The host waits for NVDEC completion before copying in display order and
+   for a flushed copy-engine semaphore before drawing. Intel GLES compares
+   the image with an independently imported reference in an offscreen
+   pbuffer. Reading the comparison result completes sampling before reuse.
+   An asynchronous client would need to signal when it has finished with
+   each output buffer. This test does not rely on implicit DMA-BUF fences.
+
+Both streams passed on the HD 4600 with 36 copies and one video import each.
+All 72 rendered frames matched VDPAU with zero RGB delta, including 23 B
+pictures. The comparison measures rendered colors.
+
 ## Capture a VDPAU trace
 
 Run the Python 3 script installed alongside `rmtrace.so` and `nvdec_compat` by

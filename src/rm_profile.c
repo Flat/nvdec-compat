@@ -2,6 +2,7 @@
 #include "report.h"
 #include "nvdec_classes.h"
 #include <class/clc06f.h>
+#include <classes/dma-copy/clc1b5.h>
 #include <class/clc661.h>
 #include <class/clca6f.h>
 #include <string.h>
@@ -28,15 +29,20 @@ static bool gpu_has_class(const struct gpu_info *info, NvU32 cls)
     return false;
 }
 
+static bool gpu_has_engine(const struct gpu_info *gpu, NvU32 engine)
+{
+    for (unsigned i = 0; i < gpu->engines.engineCount; ++i)
+        if (gpu->engines.engineList[i] == engine)
+            return true;
+    return false;
+}
+
 static bool available(const struct gpu_info *gpu, const struct rm_profile *profile)
 {
     if (!gpu_has_class(gpu, profile->fifo) || !gpu_has_class(gpu, profile->decoder) ||
         (profile->usermode && !gpu_has_class(gpu, profile->usermode)))
         return false;
-    for (unsigned i = 0; i < gpu->engines.engineCount; ++i)
-        if (gpu->engines.engineList[i] == profile->engine)
-            return true;
-    return false;
+    return gpu_has_engine(gpu, profile->engine);
 }
 
 static void configure_decoder(struct rm_profile *profile)
@@ -72,6 +78,9 @@ struct rm_profile rm_select_profile(const struct gpu_info *gpu, const char *vers
             continue;
         if (!strcmp(version, verified[i].version)) {
             configure_decoder(&p);
+            if (p.fifo == PASCAL_CHANNEL_GPFIFO_A && gpu_has_class(gpu, PASCAL_DMA_COPY_B) &&
+                gpu_has_engine(gpu, NV2080_ENGINE_TYPE_COPY0))
+                p.copy_class = PASCAL_DMA_COPY_B;
             return p;
         }
         candidate = p;
