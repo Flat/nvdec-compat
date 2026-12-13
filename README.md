@@ -52,14 +52,27 @@ Generate the samples once. The command uses `curl` to download the VC-1 sample f
 
 On a multi-GPU system, add `--minor 1` to test only `/dev/nvidia1`, for example. Use `./build/nvdec_compat --info-only` to collect inventory without generating samples or submitting decode jobs.
 
-| Result | What to do |
-| --- | --- |
-| `PASS` | The named check passed. Reports from working systems are welcome. |
-| `suite SKIP (unknown driver branch)` or `suite SKIP (unsupported classes or engine)` | Direct decoding was skipped. Capture an NVDEC trace below. |
-| Individual `SKIP` | Check the reason. A sample or render node may be missing, or the profile may lack support for that test. |
-| `FAIL` | Capture a trace and check the archive for errors. |
+The report records the Git revisions used to build the tester and both NVIDIA header repositories. Add `--verbose` for full class and engine lists, pixel comparison statistics and surface modifiers. Each decoder test runs in a separate process with a 30-second timeout. Increase it with `--timeout 60` on slower machines.
 
-**Check which tests ran.** The summary can show `failures=0` even when the entire decode suite was skipped.
+### Reading the summary
+
+```text
+  GPU 0 summary  PASS
+    Decode       26 passed, 0 failed, 0 skipped, 484 frames
+    Validation   2 passed, 0 failed, 0 skipped
+    DMA-BUF      PASS  8/8 exported, 5 imported, 3 unadvertised rejections, 0 skipped
+
+Overall PASS  GPUs=1 failures=0
+```
+
+| Result | Meaning |
+| --- | --- |
+| `PASS` | All requested checks ran successfully. Reports from working systems are welcome. |
+| `PARTIAL` | Some decoding passed and other checks or GPUs were skipped. Check the sample files, GPU profile and render node access. |
+| `UNTESTED` | No decode test ran successfully and there were no failures. This is expected with `--info-only`. For an unknown driver branch or GPU profile, capture a trace below. |
+| `FAIL` | A check failed, crashed or timed out, or GPU discovery failed. Capture a trace and include the error in your issue. |
+
+The frame count covers passing decode tests. EGL can reject formats it did not advertise without failing the DMA-BUF test.
 
 ## Capture a trace and report a problem
 
@@ -72,7 +85,13 @@ Tracing needs FFmpeg with CUDA/NVDEC acceleration and the NVIDIA driver's `libcu
 tar -xOzf nvdec-traces.tar.gz report.txt capture.txt
 ```
 
-On multi-GPU systems, use `CUDA_VISIBLE_DEVICES` to select the GPU for tracing. The `--minor` option filters only the compatibility report. CUDA device indices can differ from NVIDIA device minors.
+On multi-GPU systems the tracer runs each video once per reported NVIDIA GPU. To test and trace only `/dev/nvidia1`, use the following command.
+
+```sh
+./build/trace-nvdec --minor 1 -o gpu1-traces.tar.gz
+```
+
+The tracer matches CUDA devices by PCI address and checks the GPU behind the captured decoder commands. It respects `CUDA_VISIBLE_DEVICES`. A hidden, ambiguous or mismatched GPU makes the batch `INCOMPLETE`. Check `capture.txt` and `cuda-devices.txt` in the archive.
 
 Use a new filename for each run. If the tracer reports `INCOMPLETE`, it still keeps the archive. Check `report.txt` for compatibility failures and `capture.txt` for the list of usable traces. A capture marked `PASS` means the commands were recorded successfully.
 

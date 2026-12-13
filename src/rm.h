@@ -10,6 +10,7 @@
 struct rm_device {
     int ctl, gpu_fd;
     unsigned branch;
+    NvU32 device_instance;
     NvHandle client, device, subdevice;
     nv_ioctl_card_info_t card;
     const char *step;

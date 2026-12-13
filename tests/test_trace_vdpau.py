@@ -9,6 +9,10 @@ import tempfile
 import unittest
 
 
+GPU1 = "GPU 1 0000:09:00.0 [10de:2f04] id=00000900 rm-instance=7 Test GPU"
+GPU2 = "GPU 2 0000:04:00.0 [10de:2f04] id=00000400 rm-instance=3 Test GPU"
+
+
 class TraceBatch(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -18,7 +22,9 @@ class TraceBatch(unittest.TestCase):
         self.script = self.root / "trace-nvdec"
         shutil.copyfile(source, self.script)
         (self.root / "rmtrace-cuvid.so").touch()
-        self.program("nvdec_compat", 'echo "report $@"')
+        self.program("nvdec_compat", f'echo "{GPU1}"\necho "report $@"')
+        self.cuda = self.root / "cuda_devices.py"
+        self.cuda.write_text('print("0 0000:09:00.0")')
         for name in ("ffmpeg", "mpv"):
             self.program(name, """
 echo "$@"
@@ -29,7 +35,16 @@ case "$*" in
     *error.ts*) exit 23 ;;
     *empty.ts*) exit 0 ;;
 esac
-printf 'submission=1\\n  picture setup va=0x1 bytes=0 unavailable\\n  picture setup va=0x2 bytes=64 requested=64\\n' > "$RMTRACE_NVDEC"
+instance=7
+case "$*" in
+    *"-hwaccel_device 1"*|*"--cuda-decode-device=1"*|*wrong.ts*) instance=3 ;;
+esac
+echo "submission=1 rm-instance=$instance" > "$RMTRACE_NVDEC"
+case "$*" in
+    *mixed.ts*) echo "submission=2 rm-instance=3" >> "$RMTRACE_NVDEC" ;;
+    *unknown.ts*) echo "submission=1" > "$RMTRACE_NVDEC" ;;
+esac
+printf '\\n  picture setup va=0x1 bytes=0 unavailable\\n  picture setup va=0x2 bytes=64 requested=64\\n' >> "$RMTRACE_NVDEC"
 """)
         self.archive = self.root / "result.tar.gz"
 
@@ -58,7 +73,7 @@ printf 'submission=1\\n  picture setup va=0x1 bytes=0 unavailable\\n  picture se
             self.assertIn("exit=124", summary)
             self.assertIn("exit=23", summary)
             self.assertIn("004 PASS 'working video.ivf' exit=0 pushbuffers=1 picture_setups=1", summary)
-            self.assertEqual(archive.extractfile("report.txt").read(), b"report --samples .\n")
+            self.assertEqual(archive.extractfile("report.txt").read(), f"{GPU1}\nreport --samples . --verbose --timeout 30\n".encode())
             self.assertIn(b"+cuda", archive.extractfile("004/client.log").read())
             self.assertNotIn("reference.nv12", summary)
 
@@ -100,16 +115,60 @@ printf 'submission=1\\n  picture setup va=0x1 bytes=0 unavailable\\n  picture se
 
     def test_failed_report_keeps_results_and_captures(self):
         (self.root / "a.ts").touch()
-        self.program("nvdec_compat", 'echo "$@"\necho "decode FAIL" >&2\nexit 1')
-        result = self.launch("--minor", "1", "a.ts")
+        self.program("nvdec_compat", f'echo "{GPU1}"\necho "$@"\necho "decode FAIL" >&2\nexit 1')
+        result = self.launch("--minor", "1", "--test-timeout", "7", "a.ts")
         self.assertEqual(result.returncode, 1, result.stderr)
         with tarfile.open(self.archive) as archive:
             self.assertEqual(archive.extractfile("report.txt").read(),
-                             b"--samples samples/compat --minor 1\ndecode FAIL\n")
+                             f"{GPU1}\n--samples samples/compat --verbose --timeout 7 --minor 1\ndecode FAIL\n".encode())
             summary = archive.extractfile("capture.txt").read()
             self.assertIn(b"report_exit=1", summary)
             self.assertIn(b"captures=1 passed=1 incomplete=0", summary)
             self.assertIn(b"submission=1", archive.extractfile("001/nvdec.log").read())
+
+    def test_reordered_devices_and_minor_filter(self):
+        self.program("nvdec_compat", f'echo "{GPU2}"\necho "{GPU1}"')
+        self.cuda.write_text('print("0 0000:09:00.0")\nprint("1 0000:04:00.0")')
+        (self.root / "a.ts").touch()
+        for client in ("ffmpeg", "mpv"):
+            for extra in ([], ["--minor", "2"]):
+                with self.subTest(client=client, extra=extra):
+                    result = self.launch("--client", client, *extra, "a.ts")
+                    self.assertEqual(result.returncode, 0, result.stdout)
+                    with tarfile.open(self.archive) as archive:
+                        summary = archive.extractfile("capture.txt").read().decode()
+                        self.assertIn("minor=2 pci=0000:04:00.0 rm-instance=3 cuda=1 gpu-verified=1", summary)
+                        self.assertEqual("minor=1 pci=0000:09:00.0 rm-instance=7 cuda=0" in summary, not extra)
+                        self.assertIn("targets=1/1" if extra else "targets=2/2", summary)
+                    self.archive.unlink()
+
+    def test_wrong_unknown_and_mixed_submission_devices(self):
+        for name in ("wrong.ts", "unknown.ts", "mixed.ts"):
+            (self.root / name).touch()
+        result = self.launch("--samples", ".")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout.count("gpu-verified=0"), 3)
+        self.archive.unlink()
+        (self.root / "rmtrace.so").touch()
+        result = self.launch("--backend", "vdpau", "--minor", "1", "wrong.ts")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("observed-rm=3", result.stdout)
+
+    def test_hidden_or_ambiguous_device(self):
+        self.program("nvdec_compat", f'echo "{GPU2}"\necho "{GPU1}"')
+        (self.root / "a.ts").touch()
+        result = self.launch("a.ts")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("CUDA matches=0", result.stdout)
+        self.assertIn("gpu-verified=1", result.stdout)
+        self.archive.unlink()
+        self.cuda.write_text('print("0 0000:09:00.0")\nprint("1 0000:09:00.0")')
+        result = self.launch("--minor", "1", "a.ts")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("CUDA matches=2", result.stdout)
+        with tarfile.open(self.archive) as archive:
+            self.assertNotIn("001/client.log", archive.getnames())
+            self.assertIn("cuda-devices.txt", archive.getnames())
 
     def test_report_modes(self):
         (self.root / "a.ts").touch()

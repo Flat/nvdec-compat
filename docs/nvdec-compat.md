@@ -23,6 +23,34 @@ The build reads DRM ioctl definitions from `kernel-open/nvidia-drm` and NVKMS la
 
 For a report without traces, copy the output of `nvdec_compat` into the issue. Use `--info-only` to collect inventory without submitting GPU tests, `--minor N` to choose one NVIDIA card, or `--samples DIR` to use another fixture directory. The report prints the kernel release, loaded NVIDIA driver and available GSP firmware version, GPU name and PCI IDs, architecture and revision, RM classes and engine IDs, and the raw NVDEC capability bytes per instance.
 
+### Reports and worker isolation
+
+The build embeds the Git commit of the project, `open-gpu-doc` and
+`open-gpu-kernel-modules`. Meson refreshes the values at build time using
+the configured header paths. A `-dirty` suffix denotes tracked changes.
+An unpacked source tree without its own Git metadata reports `unknown`.
+
+The compact report groups decode results, AV1 stream validation and synthetic
+DMA-BUF checks by GPU. Use `--verbose` for full inventory and codec diagnostics.
+For MPEG comparisons, `max-rgb-delta=8/9` means the largest channel difference
+was 8 and the allowed maximum was 9. A rejected format is a failure only
+when EGL advertised the format and modifier together.
+
+Each decode fixture, AV1 stream check and the synthetic DMA-BUF group runs in
+a separate child process. Workers run sequentially. The parent records a
+signal, missing result or timeout as a failure and continues. The default
+limit is 30 seconds per worker. `--timeout N` accepts 1 to 86400 seconds.
+It includes setup, decoding, comparison and cleanup. Increase it for
+interactive `--vp9-show-mismatch` sessions. A driver stuck in a kernel
+wait can outlast a kill request, and a GPU reset can affect later tests.
+
+A failure takes priority over all other results. Without failures, zero
+passing decodes gives `UNTESTED`. Skips alongside passing decodes give
+`PARTIAL`, including tests outside the selected decoder profile. Interop
+mode counts only its requested MPEG-2 fixtures. The overall result also
+accounts for GPUs where no tests ran. `FAIL` returns 1, invalid arguments
+return 2 and other report outcomes return 0.
+
 ### Predicted VDPAU capabilities
 
 The compact report includes a predicted VDPAU mask. Run `./build/nvdec_compat --info-only`
@@ -83,8 +111,25 @@ pictures. The comparison measures rendered colors.
 The default launcher uses NVDEC for every codec and works on Wayland or
 without a display server. It needs x86-64 glibc, the NVIDIA CUDA and CUVID
 driver libraries, and an NVDEC-capable FFmpeg or mpv. The capture runs
-independently of the [direct decoder profile selection](rm-portability.md#profile-selection). Use `CUDA_VISIBLE_DEVICES`
-to select the CUDA GPU. `--minor` filters only the report.
+independently of the [direct decoder profile selection](rm-portability.md#profile-selection). Use `--minor N`
+to select the same Linux GPU minor for both the report and NVDEC tracing.
+By default, each video is traced once per GPU in the report.
+
+The [CUDA probe](../src/trace/cuda_devices.py) runs in the client environment,
+including any `CUDA_VISIBLE_DEVICES` or `CUDA_DEVICE_ORDER` settings. Its
+`cuda-devices.txt` lists visible ordinals and PCI addresses. The launcher
+matches each reported PCI address to a unique CUDA ordinal and passes it
+to FFmpeg via `-hwaccel_device` or mpv via `--cuda-decode-device`. It
+skips missing or ambiguous targets, keeps tracing other GPUs and returns
+an incomplete batch. Selecting a hidden GPU never falls back to CUDA 0.
+
+For independent verification, the report records the RM device instance
+from `GPU_GET_ID_INFO_V2`. The [submission tracker](../src/trace/submission.c)
+follows the decoder's FIFO and optional channel group back to the client's
+`NV01_DEVICE_0` allocation. Every recorded submission must identify the
+same expected instance. Check `minor`, `pci`, `rm-instance`, `cuda` and
+`gpu-verified` in each capture result. Missing or mixed identities and
+mismatches produce `INCOMPLETE`, with the observed instances logged.
 
 ```sh
 # All generated videos in samples/compat, one archive
@@ -100,7 +145,7 @@ With no explicit files the script selects videos by suffix in the sample
 directory, excluding sidecars and the retired `mpeg1-ipb.ts` fixture.
 It does not recurse. Explicit local files can have other extensions.
 Each capture starts a fresh process with the tracer preloaded. Defaults
-are 16 output frames and a 60-second timeout per process. Adjust with
+are 16 output frames and a 60-second timeout per trace client. Adjust with
 `--frames` and `--timeout`. Reordering, hidden pictures and client buffering
 can cause the number of decoded pictures to exceed the output frame limit.
 
@@ -113,14 +158,18 @@ to snapshot the NVDEC ring after each `cuvidDecodePicture`.
 
 The old launcher name `trace-vdpau` also defaults to NVDEC. For a comparison
 on X11, use `--backend vdpau` with a supported input and the optional
-VDPAU tracer. Only that backend uses `DISPLAY` to select a GPU. VDPAU
-has no VP8 profile.
+VDPAU tracer. This backend runs once per video on the GPU selected by
+`DISPLAY`. With `--minor` its submissions must match that GPU minor.
+Otherwise the observed instance must match exactly one reported GPU.
+VDPAU has no VP8 profile.
 
-The tracer runs `nvdec_compat` once and saves its output and errors as
+The tracer runs `nvdec_compat --verbose` once. Use `--test-timeout` to
+adjust its per-worker timeout and `--report-timeout` to change the overall
+report limit (1200 seconds by default). The archive saves output and errors as
 `report.txt` in the archive. The default includes all enabled direct tests
 from `--samples`, even when you specify individual videos for tracing.
 Use `--info-only` to skip direct tests. The previous `--full-report` option
-still works. A failed compatibility run does not prevent trace collection.
+still works. A failed test does not prevent trace collection for GPUs with complete inventory records.
 
 The top-level `capture.txt` records the report exit status and maps numbered
 directories to filenames and results. Each attempted capture contains `rmtrace.log`,

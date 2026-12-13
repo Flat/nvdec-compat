@@ -1,3 +1,5 @@
+#include "build_info.h"
+#include "test_runner.h"
 #include "rm_channel_580.h"
 #include "codec.h"
 #include "dmabuf.h"
@@ -40,12 +42,35 @@ static unsigned required_suite(const struct codec_case *test)
     }
 }
 
-static int run_codec(const nv_ioctl_card_info_t *card, unsigned branch, const struct rm_profile *profile,
-                     const char *dir,
-                     const struct codec_case *test, bool vdpau, bool vp9_display, enum vp9_native_mode native_mode, bool show_mismatch, const char *peer)
+struct report_options {
+    const char *dir, *peer;
+    bool info_only, vdpau, vp9_display, show_mismatch;
+    enum vp9_native_mode native_mode;
+    bool verbose;
+    unsigned timeout;
+    long minor;
+};
+
+struct codec_job {
+    const nv_ioctl_card_info_t *card;
+    unsigned branch;
+    const struct rm_profile *profile;
+    const struct report_options *options;
+    const struct codec_case *test;
+};
+
+static struct test_result run_codec(void *context)
 {
+    const struct codec_job *job = context;
+    const struct report_options *opts = job->options;
+    const struct codec_case *test = job->test;
+    const struct rm_profile *profile = job->profile;
+    const char *dir = opts->dir, *peer = opts->peer;
+    bool vdpau = opts->vdpau, show_mismatch = opts->show_mismatch;
+    enum vp9_native_mode native_mode = opts->native_mode;
+    bool vp9_display = (opts->vp9_display || native_mode) && test->coverage == VP9_INTER;
     struct rm_device rm;
-    int rc = rm_open(&rm, card, branch);
+    int rc = rm_open(&rm, job->card, job->branch);
     const char *step = rm.step;
     struct channel channel = {0};
     struct decode_result result = {0};
@@ -111,7 +136,12 @@ static int run_codec(const nv_ioctl_card_info_t *card, unsigned branch, const st
         step = result.step;
     }
     bool skip = !peer && !explicit_display && rc == -ENOENT && step && (!strcmp(step, "open fixture") || !strcmp(step, "open AV1 reference") ||
+                        !strcmp(step, "open grain-free AV1 reference") || !strcmp(step, "prepare AV1 CDF seed") ||
                         !strcmp(step, "prepare AV1 keyframe") || !strcmp(step, "parse transport stream"));
+    if (!rc && !result.frames) {
+        rc = -ENODATA;
+        step = "verify displayed frames";
+    }
     if (!rc && (display && !limit ? result.different != 0 : result.max_delta > limit)) {
         rc = -EILSEQ;
         step = "pixel comparison";
@@ -169,9 +199,29 @@ static int run_codec(const nv_ioctl_card_info_t *card, unsigned branch, const st
         rc = -EIO;
         step = "verify one linear import and one copy per display";
     }
-    printf("  %-20s %s", test->name, skip ? "SKIP" : rc ? "FAIL" : "PASS");
+    /* Delay the verdict until the decoder and RM resources have closed. */
+    uint32_t notifier[4];
+    bool have_notifier = rc == -ETIMEDOUT && channel.errnote.ptr;
+    if (have_notifier) {
+        const volatile uint32_t *note = channel.errnote.ptr;
+        for (unsigned i = 0; i < 4; ++i)
+            notifier[i] = note[i];
+    }
+    channel_close(&channel);
+    rm_close(&rm);
+    printf("  %-22s %s", test->name, skip ? "SKIP" : rc ? "FAIL" : "PASS");
     if (result.frames) {
         printf(" ref=%s frames=%u", test->vdpau_ref && vdpau ? "vdpau" : av1 ? "dav1d" : (vp8 || vp9) ? "libvpx" : "ffmpeg", result.frames);
+        if (!opts->verbose && !rc) {
+            if (limit)
+                printf(" max-rgb-delta=%u/%u", result.max_delta, limit);
+            else
+                printf(" exact");
+            if (display)
+                printf(" EGL");
+        }
+    }
+    if (result.frames && (opts->verbose || rc)) {
         if (display)
             printf(" diff-pixels=%" PRIu64, result.different);
         else
@@ -224,39 +274,59 @@ static int run_codec(const nv_ioctl_card_info_t *card, unsigned branch, const st
     }
     if (rc)
         printf(" (%s: %s)", step ? step : "setup", rc == -EILSEQ ? "pixel mismatch" : rm_error(rc));
-    if (rc == -ETIMEDOUT && channel.errnote.ptr) {
-        const volatile uint32_t *note = channel.errnote.ptr;
-        printf(" notifier=%08x/%08x/%08x/%08x", note[0], note[1], note[2], note[3]);
-    }
+    if (have_notifier)
+        printf(" notifier=%08x/%08x/%08x/%08x", notifier[0], notifier[1], notifier[2], notifier[3]);
     putchar('\n');
-    channel_close(&channel);
-    rm_close(&rm);
-    return rc && !skip;
+    return (struct test_result){
+        .status = skip ? TEST_SKIP : rc ? TEST_FAIL : TEST_PASS,
+        .frames = result.frames,
+    };
 }
 
 static void usage(const char *app)
 {
-    printf("Usage: %s [--info-only] [--interop RENDER_NODE] [--samples DIR] [--minor N] [--vdpau-reference] [--vp9-display | --vp9-native-display | --vp9-native-zero-header | --vp9-native-omit-header | --vp9-native-host | --vp9-show-mismatch]\n", app);
+    printf("Usage: %s [--info-only] [--verbose] [--timeout SECONDS] [--interop RENDER_NODE] [--samples DIR] [--minor N] [--vdpau-reference] [--vp9-display | --vp9-native-display | --vp9-native-zero-header | --vp9-native-omit-header | --vp9-native-host | --vp9-show-mismatch]\n", app);
 }
 
-struct report_options {
-    const char *dir, *peer;
-    bool info_only, vdpau, vp9_display, show_mismatch;
-    enum vp9_native_mode native_mode;
-    long minor;
+struct plan_job {
+    const char *dir;
+    unsigned depth;
 };
+
+static struct test_result run_plan(void *context)
+{
+    const struct plan_job *plan = context;
+    int rc = av1_check_plan(plan->dir, plan->depth);
+    if (rc)
+        printf("  AV1 %u-bit stream plan %s (%s)\n", plan->depth,
+               rc == -ENOENT ? "SKIP" : "FAIL", rm_error(rc));
+    return (struct test_result){ .status = rc == -ENOENT ? TEST_SKIP : rc ? TEST_FAIL : TEST_PASS };
+}
+
+static void print_counts(const char *label, struct test_counts counts)
+{
+    printf("    %-12s %u passed, %u failed, %u skipped", label, counts.passed,
+           counts.failed, counts.skipped);
+    if (counts.frames)
+        printf(", %u frames", counts.frames);
+    putchar('\n');
+}
 
 static int run_report(const struct report_options *options)
 {
     const char *dir = options->dir;
-    bool info_only = options->info_only, vdpau = options->vdpau;
+    bool info_only = options->info_only;
     long minor = options->minor;
     struct utsname system;
+    printf("nvdec-compat 2");
     if (!uname(&system))
-        printf("nvdec-compat 1 | %s %s %s\n", system.sysname, system.release, system.machine);
+        printf(" | %s %s %s", system.sysname, system.release, system.machine);
+    putchar('\n');
+    printf("Build  project=%s open-gpu-doc=%s open-gpu-kernel-modules=%s\n",
+           PROJECT_REVISION, GPU_DOC_REVISION, GPU_KERNEL_REVISION);
     int fd = open("/dev/nvidiactl", O_RDWR | O_CLOEXEC);
     if (fd < 0) {
-        printf("RM discovery FAIL (%s)\n", rm_error(-errno));
+        printf("RM discovery FAIL (%s)\nOverall FAIL (inventory unavailable)\n", rm_error(-errno));
         return 1;
     }
     nv_ioctl_rm_api_version_t version = { .cmd = NV_RM_API_VERSION_CMD_QUERY };
@@ -264,19 +334,27 @@ static int run_report(const struct report_options *options)
     int rc = rm_discover(fd, &version, cards);
     close(fd);
     if (rc) {
-        printf("RM discovery FAIL (%s)\n", rm_error(rc));
+        printf("RM discovery FAIL (%s)\nOverall FAIL (inventory unavailable)\n", rm_error(rc));
         return 1;
     }
     version.versionString[sizeof version.versionString - 1] = '\0';
     unsigned branch = 0;
     sscanf(version.versionString, "%u", &branch);
     printf("driver=%s RM-version-reply=%u\n", branch ? version.versionString : "unknown", version.reply);
-    unsigned found = 0, failures = 0;
+    unsigned found = 0, failures = 0, passed = 0, skipped = 0;
+    if (!info_only)
+        printf("Tests  mode=%s timeout=%us per test\n", options->peer ? "interop" :
+               options->vdpau ? "VDPAU references" : "standard", options->timeout);
     for (unsigned i = 0; i < NV_MAX_DEVICES; ++i) {
         const nv_ioctl_card_info_t *card = &cards[i];
         if (!card->valid || (minor >= 0 && card->minor_number != (unsigned long)minor))
             continue;
         ++found;
+        putchar('\n');
+        struct test_counts decode = {0}, plans = {0};
+        struct test_result dma = {0};
+        bool ran_dma = false;
+        unsigned errors = 0;
         struct rm_device rm;
         rc = rm_open(&rm, card, branch);
         if (rc) {
@@ -285,10 +363,10 @@ static int run_report(const struct report_options *options)
                    card->minor_number, pci->domain, pci->bus, pci->slot, pci->function,
                    pci->vendor_id, pci->device_id, card->gpu_id, rc == -ENOTSUP ? "SKIP" : "FAIL",
                    rm.step, rm_error(rc));
-            failures += rc != -ENOTSUP;
+            errors = rc != -ENOTSUP;
         } else {
             struct gpu_info gpu = {0};
-            report_gpu(&rm, &gpu, info_only);
+            report_gpu(&rm, &gpu, info_only || options->verbose);
             const struct rm_profile profile = rm_select_profile(&gpu, branch);
             enum rm_channel_abi abi = rm_channel_abi_for_branch(branch);
             if (profile.fifo)
@@ -298,7 +376,7 @@ static int run_report(const struct report_options *options)
                        !profile.suite ? "disabled" : profile.usermode ? "token" : "GPPut");
             if (options->peer && !profile.copy_class) {
                 printf("  interop FAIL (no verified copy engine on this profile)\n");
-                ++failures;
+                ++errors;
             } else if (info_only || profile.suite == RM_NO_CODECS) {
                 printf("  suite SKIP (%s)\n", info_only ? "info only" :
                        abi == RM_CHANNEL_UNKNOWN ? "unknown driver branch" : "unsupported classes or engine");
@@ -331,43 +409,88 @@ static int run_report(const struct report_options *options)
                     { "VP9 10-bit moving", "vp9-inter-10bit.ivf", "vp9-inter-10bit.p010", NULL, 10, true, VP9_INTER, NULL },
                     { "VP9 12-bit moving", "vp9-inter-12bit.ivf", "vp9-inter-12bit.p012", NULL, 12, true, VP9_INTER, NULL },
                 };
-                if (profile.suite != RM_FULL_SUITE)
-                    printf("  running only codecs verified on this profile\n");
-                if (!options->peer && (profile.suite & RM_TEST_VP9_8) && !(profile.suite & RM_TEST_VP9_HIGH))
-                    printf("  VP9 Profile 2 SKIP (10/12-bit decode unavailable on this profile)\n");
+                unsigned outside_profile = 0;
+                puts("\n  Decode");
                 for (size_t j = 0; j < sizeof cases / sizeof *cases; ++j) {
-                    if (options->peer && cases[j].coverage != MPEG2_INTER)
+                    const struct codec_case *test = &cases[j];
+                    if (options->peer && test->coverage != MPEG2_INTER)
                         continue;
-                    if (!(profile.suite & required_suite(&cases[j])))
+                    if (!(profile.suite & required_suite(test))) {
+                        ++outside_profile;
+                        ++decode.skipped;
+                        if (options->verbose)
+                            printf("  %-22s SKIP (outside decoder profile)\n", test->name);
                         continue;
-                    failures += run_codec(card, branch, &profile, dir, &cases[j], vdpau,
-                                          (options->vp9_display || options->native_mode) && cases[j].coverage == VP9_INTER,
-                                          options->native_mode, options->show_mismatch, options->peer);
+                    }
+                    struct codec_job job = { card, branch, &profile, options, test };
+                    count_result(&decode, run_isolated(test->name, options->timeout, run_codec, &job));
                 }
-                for (unsigned depth = 8; !options->peer && (profile.suite & RM_TEST_AV1) && depth <= 10; depth += 2) {
-                    int plan_rc = av1_check_plan(dir, depth);
-                    if (plan_rc)
-                        printf("  AV1 %u-bit stream plan %s (%s)\n", depth,
-                               plan_rc == -ENOENT ? "SKIP" : "FAIL", rm_error(plan_rc));
-                    failures += plan_rc && plan_rc != -ENOENT;
+                if (outside_profile && !options->verbose)
+                    printf("  SKIP %u tests outside decoder profile (see --verbose)\n", outside_profile);
+                if (!options->peer && (profile.suite & RM_TEST_AV1)) {
+                    puts("\n  Validation");
+                    for (unsigned depth = 8; depth <= 10; depth += 2) {
+                        struct plan_job plan = { dir, depth };
+                        char name[32];
+                        snprintf(name, sizeof name, "AV1 %u-bit stream plan", depth);
+                        count_result(&plans, run_isolated(name, options->timeout, run_plan, &plan));
+                    }
                 }
-                if (!options->peer)
-                    failures += dmabuf_tests(&rm);
+                if (!options->peer) {
+                    putchar('\n');
+                    ran_dma = true;
+                    dma = run_isolated("DMA-BUF", options->timeout, dmabuf_tests, &rm);
+                }
             }
         }
         rm_close(&rm);
+        errors += decode.failed + plans.failed + (dma.status == TEST_FAIL);
+        unsigned missing = decode.skipped + plans.skipped + (dma.status == TEST_SKIP);
+        printf("\n  GPU %u summary  %s\n", card->minor_number,
+               summary_status(decode.passed, errors, missing));
+        if (decode.passed || decode.failed || decode.skipped)
+            print_counts("Decode", decode);
+        if (plans.passed || plans.failed || plans.skipped)
+            print_counts("Validation", plans);
+        if (ran_dma) {
+            printf("    DMA-BUF      %s", dma.status == TEST_FAIL ? "FAIL" :
+                   dma.status == TEST_SKIP ? "SKIP" : "PASS");
+            if (dma.dma.formats)
+                printf("  %u/%u exported, %u imported, %u unadvertised rejections, %u skipped",
+                       dma.dma.exported, dma.dma.formats, dma.dma.imported, dma.dma.rejected, dma.dma.skipped);
+            putchar('\n');
+        }
+        failures += errors;
+        passed += decode.passed;
+        skipped += missing + !decode.passed;
     }
-    printf("summary GPUs=%u failures=%u\n", found, failures);
-    return !found || failures;
+    if (!found) {
+        puts("No matching NVIDIA GPU");
+        ++failures;
+    }
+    printf("\nOverall %s  GPUs=%u failures=%u\n", summary_status(passed, failures, skipped),
+           found, failures);
+    return failures != 0;
 }
 
 int main(int argc, char **argv)
 {
-    struct report_options options = { .dir = "samples/compat", .minor = -1 };
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    struct report_options options = { .dir = "samples/compat", .minor = -1, .timeout = 30 };
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--info-only"))
             options.info_only = true;
-        else if (!strcmp(argv[i], "--interop") && i + 1 < argc)
+        else if (!strcmp(argv[i], "--verbose"))
+            options.verbose = true;
+        else if (!strcmp(argv[i], "--timeout") && i + 1 < argc) {
+            char *end;
+            long seconds = strtol(argv[++i], &end, 10);
+            if (*end || seconds < 1 || seconds > 86400) {
+                usage(argv[0]);
+                return 2;
+            }
+            options.timeout = seconds;
+        } else if (!strcmp(argv[i], "--interop") && i + 1 < argc)
             options.peer = argv[++i];
         else if (!strcmp(argv[i], "--vdpau-reference"))
             options.vdpau = true;

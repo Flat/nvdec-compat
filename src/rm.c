@@ -125,6 +125,7 @@ int rm_open(struct rm_device *rm, const nv_ioctl_card_info_t *card, unsigned bra
     rc = rm_control(rm->ctl, rm->client, rm->client, NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2, &id, sizeof id);
     if (rc)
         return rc;
+    rm->device_instance = id.deviceInstance;
     NV0080_ALLOC_PARAMETERS device = { .deviceId = id.deviceInstance };
     rm->step = "allocate device";
     rm->device = 1;

@@ -136,9 +136,9 @@ void report_gpu(const struct rm_device *rm, struct gpu_info *info, bool details)
     int rc = rm_control(rm->ctl, rm->client, rm->subdevice,
                         NV2080_CTRL_CMD_GPU_GET_NAME_STRING, &name, bytes);
     name.text.ascii[sizeof name.text.ascii - 1] = 0;
-    printf("GPU %u %04x:%02x:%02x.%u [%04x:%04x] id=%08x %s\n",
+    printf("GPU %u %04x:%02x:%02x.%u [%04x:%04x] id=%08x rm-instance=%u %s\n",
            card->minor_number, pci->domain, pci->bus, pci->slot, pci->function,
-           pci->vendor_id, pci->device_id, card->gpu_id,
+           pci->vendor_id, pci->device_id, card->gpu_id, rm->device_instance,
            rc ? "name unavailable" : (const char *)name.text.ascii);
     rc = rm_control(rm->ctl, rm->client, rm->subdevice, NV2080_CTRL_CMD_MC_GET_ARCH_INFO,
                     &info->arch, sizeof info->arch);
@@ -168,7 +168,8 @@ void report_gpu(const struct rm_device *rm, struct gpu_info *info, bool details)
     }
     if (rc || info->classes.numClasses > NV0080_CTRL_GPU_CLASSLIST_MAX_SIZE)
         info->classes.numClasses = 0;
-    print_list("classes", info->classes.classList, info->classes.numClasses, rc);
+    if (details || rc)
+        print_list("classes", info->classes.classList, info->classes.numClasses, rc);
     rc = rm_control(rm->ctl, rm->client, rm->subdevice, NV2080_CTRL_CMD_GPU_GET_ENGINES_V2,
                     &info->engines, sizeof info->engines);
     if (rc) {
@@ -182,7 +183,10 @@ void report_gpu(const struct rm_device *rm, struct gpu_info *info, bool details)
     }
     if (rc || info->engines.engineCount > NV2080_GPU_MAX_ENGINES_LIST_SIZE)
         info->engines.engineCount = 0;
-    print_list("engines", info->engines.engineList, info->engines.engineCount, rc);
+    if (details || rc)
+        print_list("engines", info->engines.engineList, info->engines.engineCount, rc);
+    else
+        printf("  classes=%u engines=%u\n", info->classes.numClasses, info->engines.engineCount);
     for (unsigned i = 0; i < info->engines.engineCount; ++i) {
         NvU32 type = info->engines.engineList[i];
         if (!NV2080_ENGINE_TYPE_IS_NVDEC(type))

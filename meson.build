@@ -20,7 +20,14 @@ nv_headers = include_directories(
 )
 headers = include_directories('src', 'src/decode')
 
+build_info = custom_target('build-info',
+  input: 'src/build_info.py',
+  output: 'build_info.h',
+  command: [find_program('python3'), '@INPUT@', '@OUTPUT@', root, gpu_doc, kernel],
+  build_always_stale: true,
+)
 compat = executable('nvdec_compat',
+  build_info, 'src/test_runner.c',
   'src/main.c',
   'src/report.c',
   'src/rm.c',
@@ -65,6 +72,7 @@ cuvid_tracer = shared_module('rmtrace-cuvid', 'src/trace/cuvid.c',
   name_prefix: '', link_whole: trace_core, dependencies: dl,
 )
 trace_deps = [compat, cuvid_tracer]
+configure_file(input: 'src/trace/cuda_devices.py', output: 'cuda_devices.py', copy: true)
 
 # Optional X11 reference tools for comparing the two driver paths.
 vdpau = dependency('vdpau', required: get_option('vdpau'))
@@ -113,3 +121,10 @@ abi = executable('rm-abi', 'tests/rm_abi.c',
 test('check-rm-profile', profile_check)
 test('rm-abi', abi)
 test('trace-nvdec', find_program('python3'), args: files('tests/test_trace_vdpau.py'))
+runner_check = executable('check-test-runner',
+  'tests/test_runner.c', 'src/test_runner.c',
+  include_directories: headers,
+  c_args: ['-UNDEBUG', '-D_GNU_SOURCE'],
+  build_by_default: false,
+)
+test('test-runner', runner_check, timeout: 10)

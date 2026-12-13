@@ -149,12 +149,14 @@ int dmabuf_alloc_vram(const struct rm_device *rm, NvHandle handle, size_t size)
 }
 
 static bool probe_egl(EGLDisplay display, const struct image_format *format, int fd,
-                      unsigned pitch, unsigned chroma_offset, unsigned chroma_size, uint64_t modifier)
+                      unsigned pitch, unsigned chroma_offset, unsigned chroma_size, uint64_t modifier,
+                      struct dma_stats *stats)
 {
     PFNEGLQUERYDMABUFMODIFIERSEXTPROC query = (void *)eglGetProcAddress("eglQueryDmaBufModifiersEXT");
     PFNEGLCREATEIMAGEKHRPROC create = (void *)eglGetProcAddress("eglCreateImageKHR");
     PFNEGLDESTROYIMAGEKHRPROC destroy = (void *)eglGetProcAddress("eglDestroyImageKHR");
     if (display == EGL_NO_DISPLAY || !query || !create || !destroy) {
+        ++stats->skipped;
         printf(" egl=SKIP");
         return true;
     }
@@ -197,14 +199,20 @@ static bool probe_egl(EGLDisplay display, const struct image_format *format, int
     printf(" advertised=%s%s", advertised ? "yes" : "no", external_only ? "(external)" : "");
     if (image == EGL_NO_IMAGE_KHR) {
         printf(" egl=%s(0x%x)", advertised ? "FAIL" : "reject", eglGetError());
+        if (!advertised)
+            ++stats->rejected;
         return !advertised;
     }
-    printf(" egl=PASS");
-    return destroy(display, image) == EGL_TRUE;
+    ++stats->imported;
+    bool ok = destroy(display, image) == EGL_TRUE;
+    printf(" egl=PASS%s", ok ? "" : " destroy=FAIL");
+    return ok;
 }
 
-int dmabuf_tests(const struct rm_device *rm)
+struct test_result dmabuf_tests(void *context)
 {
+    const struct rm_device *rm = context;
+    struct test_result result = {0};
     static const struct image_format formats[] = {
         { "NV12", DRM_FORMAT_NV12, 1, 2, TEST_HEIGHT / 2 },
         { "P010", DRM_FORMAT_P010, 2, 2, TEST_HEIGHT / 2 },
@@ -222,13 +230,14 @@ int dmabuf_tests(const struct rm_device *rm)
     if (drm < 0) {
         bool skip = drm == -ENODEV || drm == -ENOTSUP || drm == -EACCES || drm == -ENOENT;
         printf("  DMA-BUF %s (%s)\n", skip ? "SKIP" : "FAIL", rm_error(drm));
-        return !skip;
+        result.status = skip ? TEST_SKIP : TEST_FAIL;
+        return result;
     }
     EGLDisplay display = dmabuf_open_egl(drm);
     printf("  DMA-BUF synthetic VRAM block-linear modifier=0x%016" PRIx64
            " egl-device=%s\n", modifier, display == EGL_NO_DISPLAY ? "unavailable" : "available");
 
-    int failures = 0;
+    result.dma.formats = sizeof formats / sizeof *formats;
     for (unsigned i = 0; i < sizeof formats / sizeof *formats; ++i) {
         const struct image_format *format = &formats[i];
         unsigned pitch = TEST_WIDTH * format->bytes_per_luma;
@@ -243,10 +252,12 @@ int dmabuf_tests(const struct rm_device *rm)
         printf("    %-6s", format->name);
         if (rc) {
             printf(" prime=FAIL (%s)", rm_error(rc));
-            ++failures;
+            result.status = TEST_FAIL;
         } else {
             printf(" prime=PASS");
-            failures += !probe_egl(display, format, prime_fd, pitch, chroma_offset, chroma_size, modifier);
+            ++result.dma.exported;
+            if (!probe_egl(display, format, prime_fd, pitch, chroma_offset, chroma_size, modifier, &result.dma))
+                result.status = TEST_FAIL;
         }
         putchar('\n');
         if (prime_fd >= 0)
@@ -257,5 +268,7 @@ int dmabuf_tests(const struct rm_device *rm)
     if (display != EGL_NO_DISPLAY)
         eglTerminate(display);
     close(drm);
-    return failures;
+    if (result.status != TEST_FAIL && result.dma.skipped)
+        result.status = TEST_SKIP;
+    return result;
 }

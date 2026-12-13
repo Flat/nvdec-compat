@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Bundle the compatibility report and headless NVDEC captures in one archive."""
 import argparse
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
@@ -23,19 +24,67 @@ def positive(value):
     return number
 
 
-def client_command(client, frames, video, backend):
+@dataclass(frozen=True)
+class GPU:
+    minor: int
+    pci: str
+    instance: int
+
+    def label(self):
+        return f"minor={self.minor} pci={self.pci} rm-instance={self.instance}"
+
+
+def inventory(report, minor):
+    # Only accept complete device records from nvdec_compat.
+    matches = re.findall(r"^GPU (\d+) ([0-9a-f]+:[0-9a-f]{2}:[0-9a-f]{2}\.\d) "
+                         r"\[[0-9a-f]+:[0-9a-f]+\] id=[0-9a-f]+ rm-instance=(\d+) ", report, re.M)
+    return [GPU(int(number), pci, int(instance)) for number, pci, instance in matches
+            if minor is None or int(number) == minor]
+
+
+def targets(args, gpus, tracer, root, summary):
+    if not gpus:
+        summary.append("INCOMPLETE no matching GPU in report")
+        return []
+    if args.backend == "vdpau":
+        # DISPLAY selects a single GPU. Identify it from the observed submissions.
+        return [(gpus, None)]
+
+    # Probe in a separate process with the same CUDA visibility and ordering
+    # as the clients. The Linux device minor is not a CUDA ordinal.
+    log = root / "cuda-devices.txt"
+    status = run([sys.executable, tracer.parent / "cuda_devices.py"], log, args.timeout)
+    if status:
+        summary.append(f"INCOMPLETE CUDA discovery exit={status}, see cuda-devices.txt")
+        return []
+    devices = re.findall(r"^(\d+) (\S+)$", log.read_text(errors="replace"), re.M)
+    selected = []
+    for gpu in gpus:
+        ordinals = [int(index) for index, pci in devices if pci == gpu.pci]
+        if len(ordinals) != 1 or sum(g.instance == gpu.instance for g in gpus) != 1:
+            summary.append(f"INCOMPLETE {gpu.label()} missing or ambiguous GPU mapping "
+                           f"(CUDA matches={len(ordinals)})")
+            continue
+        selected.append(([gpu], ordinals[0]))
+    return selected
+
+
+def client_command(client, frames, video, backend, ordinal):
     if client == "mpv":
         # nvdec-copy works with the null video output, without a graphics context.
-        output = ["--vo=null", "--hwdec=nvdec-copy"] if backend == "nvdec" else [
-            "--vo=vdpau", "--hwdec=vdpau"]
+        if backend == "nvdec":
+            output = ["--vo=null", "--hwdec=nvdec-copy", f"--cuda-decode-device={ordinal}"]
+        else:
+            output = ["--vo=vdpau", "--hwdec=vdpau"]
         return ["mpv", "--no-config", "-v", "--no-ytdl", "--no-audio", "--no-sub",
                 *output, "--hwdec-codecs=all",
                 "--hwdec-software-fallback=no", "--untimed", f"--frames={frames}",
                 "--", video]
     # FFmpeg calls the NVDEC hardware device and pixel format "cuda".
     fmt = "cuda" if backend == "nvdec" else "vdpau"
+    device = ["-hwaccel_device", str(ordinal)] if backend == "nvdec" else []
     return ["ffmpeg", "-nostdin", "-loglevel", "verbose", "-xerror", "-abort_on",
-            "empty_output", "-hwaccel", fmt, "-hwaccel_output_format", fmt,
+            "empty_output", "-hwaccel", fmt, "-hwaccel_output_format", fmt, *device,
             "-i", video, "-map", "0:v:0", "-an", "-sn", "-dn", "-frames:v", str(frames),
             "-c:v", "wrapped_avframe", "-pix_fmt", f"+{fmt}", "-f", "null", "-"]
 
@@ -54,7 +103,7 @@ def run(command, log, timeout, env=None):
             return 127
 
 
-def capture(args, tracer, video, directory):
+def capture(args, tracer, video, directory, candidates, ordinal):
     directory.mkdir()
     rm = directory / "rmtrace.log"
     nvdec = directory / "nvdec.log"
@@ -64,18 +113,32 @@ def capture(args, tracer, video, directory):
                RMTRACE_OUT=str(rm), RMTRACE_NVDEC=str(nvdec))
     if args.backend == "vdpau":
         env["VDPAU_DRIVER"] = "nvidia"
-    status = run(client_command(args.client, args.frames, video, args.backend), directory / "client.log",
-                 args.timeout, env)
+    command = client_command(args.client, args.frames, video, args.backend, ordinal)
+    status = run(command, directory / "client.log", args.timeout, env)
     submissions = pictures = 0
+    observed = set()
     with nvdec.open("rb") as log:
         for line in log:
-            submissions += line.startswith(b"submission=")
+            if line.startswith(b"submission="):
+                submissions += 1
+                match = re.search(rb" rm-instance=(\d+)\b", line)
+                instance = int(match[1]) if match else 0xffffffff
+                observed.add(instance if instance != 0xffffffff else -1)
             pictures += bool(SETUP.match(line))
     rm_bytes = rm.stat().st_size
     # A successful client exit alone can also mean software decoding.
-    ok = status == 0 and rm_bytes > 0 and submissions > 0 and pictures > 0
+    matches = [gpu for gpu in candidates if observed == {gpu.instance}]
+    verified = len(matches) == 1
+    identity = matches[0].label() if verified else (
+        candidates[0].label() if len(candidates) == 1 else "minor=unknown")
+    if ordinal is not None:
+        identity += f" cuda={ordinal}"
+    if not verified:
+        instances = [str(i) if i >= 0 else "unknown" for i in sorted(observed)]
+        identity += " observed-rm=" + (",".join(instances) or "none")
+    ok = verified and status == 0 and rm_bytes > 0 and submissions > 0 and pictures > 0
     line = (f"{directory.name} {'PASS' if ok else 'INCOMPLETE'} {video.name!r} "
-            f"exit={status} pushbuffers={submissions} picture_setups={pictures} backend={args.backend}")
+            f"exit={status} pushbuffers={submissions} picture_setups={pictures} backend={args.backend} {identity} gpu-verified={int(verified)}")
     (directory / "capture.txt").write_text(
         f"{line}\nrm_log_bytes={rm_bytes} nvdec_log_bytes={nvdec.stat().st_size}\n")
     return ok, line
@@ -85,30 +148,44 @@ def collect(args, videos, tracer, stream):
     with tempfile.TemporaryDirectory(prefix="nvdec-trace-") as temp:
         root = Path(temp).resolve()
         report = root / "report.txt"
-        command = [tracer.parent / "nvdec_compat", "--samples", args.samples]
+        command = [tracer.parent / "nvdec_compat", "--samples", args.samples, "--verbose",
+                   "--timeout", str(args.test_timeout)]
         if args.info_only:
             command.append("--info-only")
         if args.minor is not None:
             command.extend(["--minor", str(args.minor)])
-        report_status = run(command, report, args.timeout)
-        print(report.read_text(errors="replace"), end="", flush=True)
+        report_status = run(command, report, args.report_timeout)
+        report_text = report.read_text(errors="replace")
+        print(report_text, end="", flush=True)
         summary = [f"client={args.client} backend={args.backend} max_frames={args.frames} "
-                   f"timeout_seconds={args.timeout} report_exit={report_status}"]
-        passed = 0
+                   f"timeout_seconds={args.timeout} test_timeout_seconds={args.test_timeout} "
+                   f"report_timeout_seconds={args.report_timeout} report_exit={report_status}"]
+        gpus = inventory(report_text, args.minor)
+        selected = targets(args, gpus, tracer, root, summary)
+        for warning in summary[1:]:
+            print(warning, flush=True)
+        expected = len(gpus) if args.backend == "nvdec" else 1
+        passed = count = 0
         with tarfile.open(fileobj=stream, mode="w:gz") as archive:
             archive.add(report, "report.txt")
-            for index, video in enumerate(videos, 1):
-                directory = root / f"{index:03}"
-                ok, line = capture(args, tracer, video, directory)
-                print(line, flush=True)
-                summary.append(line)
-                passed += ok
-                archive.add(directory, directory.name)
-                shutil.rmtree(directory)
-            summary.append(f"captures={len(videos)} passed={passed} incomplete={len(videos) - passed}")
+            if (root / "cuda-devices.txt").exists():
+                archive.add(root / "cuda-devices.txt", "cuda-devices.txt")
+            for candidates, ordinal in selected:
+                for video in videos:
+                    count += 1
+                    directory = root / f"{count:03}"
+                    ok, line = capture(args, tracer, video, directory, candidates, ordinal)
+                    print(line, flush=True)
+                    summary.append(line)
+                    passed += ok
+                    archive.add(directory, directory.name)
+                    shutil.rmtree(directory)
+            summary.append(f"captures={count} passed={passed} incomplete={count - passed} "
+                           f"targets={len(selected)}/{expected}")
             (root / "capture.txt").write_text("\n".join(summary) + "\n")
             archive.add(root / "capture.txt", "capture.txt")
-        return report_status == 0 and passed == len(videos), passed
+        ok = report_status == 0 and count > 0 and passed == count and len(selected) == expected
+        return ok, passed, count
 
 
 def main():
@@ -118,8 +195,11 @@ def main():
                         help="headless NVDEC (default) or optional X11 VDPAU")
     parser.add_argument("--client", choices=("ffmpeg", "mpv"), default="ffmpeg")
     parser.add_argument("--frames", type=positive, default=16, help="output frames per video (16)")
-    parser.add_argument("--timeout", type=positive, default=60, help="seconds per process (60)")
-    parser.add_argument("--minor", type=int, help="filter the report only, use CUDA_VISIBLE_DEVICES for NVDEC")
+    parser.add_argument("--timeout", type=positive, default=60, help="seconds per trace client (60)")
+    parser.add_argument("--test-timeout", type=positive, default=30, help="seconds per compatibility test (30)")
+    parser.add_argument("--report-timeout", type=positive, default=1200,
+                        help="seconds for the entire compatibility report (1200)")
+    parser.add_argument("--minor", type=int, help="select /dev/nvidiaN for the report and trace")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--info-only", action="store_true",
                       help="collect inventory without rerunning compatibility tests")
@@ -129,6 +209,8 @@ def main():
                         help="fixture directory (default samples/compat)")
     parser.add_argument("videos", type=Path, nargs="*", help="local files, default all fixture videos")
     args = parser.parse_args()
+    if args.test_timeout > 86400:
+        parser.error("--test-timeout must be at most 86400 seconds")
     build = Path(__file__).resolve().parent
     tracer = build / ("rmtrace-cuvid.so" if args.backend == "nvdec" else "rmtrace.so")
     if not tracer.is_file():
@@ -151,11 +233,11 @@ def main():
     os.umask(0o077)
     with args.output.open("xb") as stream:
         try:
-            ok, passed = collect(args, videos, tracer, stream)
+            ok, passed, count = collect(args, videos, tracer, stream)
         except BaseException:
             args.output.unlink()
             raise
-    print(f"Trace batch {'PASS' if ok else 'INCOMPLETE'} ({passed}/{len(videos)} captured) {args.output}")
+    print(f"Trace batch {'PASS' if ok else 'INCOMPLETE'} ({passed}/{count} captured) {args.output}")
     return 0 if ok else 1
 
 

@@ -11,6 +11,8 @@
 #include <sys/uio.h>
 #include <unistd.h>
 #include "../rm_channel_580.h"
+#include <class/cl0080.h>
+#include <class/cla06c.h>
 #include <class/clc06f.h>
 #include <class/clca6f.h>
 #include "../nvdec_classes.h"
@@ -35,7 +37,7 @@ struct picture_methods {
     unsigned codec;
 };
 struct fifo {
-    uint32_t client, channel, decoder, entries, userd, put;
+    uint32_t client, channel, decoder, entries, userd, put, instance;
     uint64_t ring, userd_offset;
     uint64_t seen[MAX_ENTRIES];
     struct picture_methods subchannel[8];
@@ -72,10 +74,36 @@ static void remember_cpu(uint32_t client, uint32_t memory, int fd,
         }
 }
 
+/* RM handles are local to a client. Follow the actual FIFO parent,
+ * which can be a device or a channel group belonging to that device. */
+struct device_owner {
+    uint32_t client, handle, instance;
+};
+static struct device_owner owners[MAX_MAPS];
+
+static uint32_t device_instance(uint32_t client, uint32_t handle)
+{
+    for (unsigned i = 0; i < MAX_MAPS; ++i)
+        if (owners[i].client == client && owners[i].handle == handle)
+            return owners[i].instance;
+    return UINT32_MAX;
+}
+
+static void remember_owner(uint32_t client, uint32_t handle, uint32_t instance)
+{
+    for (unsigned i = 0; i < MAX_MAPS; ++i)
+        if (!owners[i].client) {
+            owners[i] = (struct device_owner){ client, handle, instance };
+            break;
+        }
+}
+
 static void forget_object(uint32_t client, uint32_t handle)
 {
     bool root = client == handle;
     for (unsigned i = 0; i < MAX_MAPS; ++i) {
+        if (owners[i].client == client && (root || owners[i].handle == handle))
+            owners[i].client = 0;
         if (cpu[i].client == client && (root || cpu[i].memory == handle))
             cpu[i].length = 0;
         if (gpu[i].client == client && (root || gpu[i].memory == handle))
@@ -119,7 +147,12 @@ void submission_ioctl(unsigned nr, const uint8_t *out, size_t size,
         uint32_t status = size == 32 ? word(out, 28) : size == 40 ?
                           word(out, 32) | word(out, 36) : word(out, 40);
         uint32_t cls = word(out, 12), handle = word(out, 8);
-        if (!status && decoder_class(cls)) {
+        if (!status && cls == NV01_DEVICE_0 &&
+            params_size >= offsetof(NV0080_ALLOC_PARAMETERS, deviceId) + 4) {
+            remember_owner(client, handle, word(params, offsetof(NV0080_ALLOC_PARAMETERS, deviceId)));
+        } else if (!status && cls == KEPLER_CHANNEL_GROUP_A) {
+            remember_owner(client, handle, device_instance(client, word(out, 4)));
+        } else if (!status && decoder_class(cls)) {
             for (unsigned i = 0; i < MAX_CHANNELS; ++i)
                 if (fifos[i].entries && fifos[i].client == client && fifos[i].channel == word(out, 4))
                     fifos[i].decoder = handle;
@@ -129,6 +162,7 @@ void submission_ioctl(unsigned nr, const uint8_t *out, size_t size,
             for (unsigned i = 0; entries && entries <= MAX_ENTRIES && i < MAX_CHANNELS; ++i)
                 if (!fifos[i].entries) {
                     fifos[i] = (struct fifo){ .client = client, .channel = handle, .entries = entries,
+                        .instance = device_instance(client, word(out, 4)),
                         .ring = quad(params, offsetof(NV_CHANNEL_ALLOC_PARAMS, gpFifoOffset)) };
                     bool old = channel_uses_580_layout(out, size);
                     size_t memory = old ? offsetof(struct rm_channel_580, hUserdMemory) :
@@ -375,9 +409,9 @@ void submission_snapshot(unsigned status)
                 continue;
             q->seen[j] = entry;
             fprintf(f, "submission=%u render=%u status=%u client=%#x channel=%#x "
-                       "decoder=%#x ring_slot=%u va=%#" PRIx64 " dwords=%u source=%s\n",
+                       "decoder=%#x ring_slot=%u va=%#" PRIx64 " dwords=%u source=%s rm-instance=%u\n",
                     ++captures, renders, status, q->client, q->channel, q->decoder, j, va, count,
-                    have_put ? "userd-put" : "ring-change");
+                    have_put ? "userd-put" : "ring-change", q->instance);
             for (unsigned k = 0; k < count; ++k)
                 fprintf(f, "%s%08x%s", k % 8 == 0 ? "  " : " ", words[k],
                         k % 8 == 7 || k + 1 == count ? "\n" : "");
