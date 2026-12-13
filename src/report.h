@@ -12,5 +12,5 @@ struct gpu_info {
     NV2080_CTRL_MC_GET_ARCH_INFO_PARAMS arch;
 };
 
-void report_gpu(const struct rm_device *rm, struct gpu_info *info);
+void report_gpu(const struct rm_device *rm, struct gpu_info *info, bool details);
 #endif

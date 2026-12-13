@@ -13,6 +13,19 @@ make compat-vc1-sample
 
 Copy the report from stdout into the issue. Use `--info-only` to collect inventory without submitting GPU tests, `--minor N` to choose one NVIDIA card, or `--samples DIR` to use another fixture directory. The report prints the kernel release, loaded NVIDIA driver and available GSP firmware version, GPU name and PCI IDs, architecture and revision, RM classes and engine IDs, and the raw NVDEC capability bytes per instance.
 
+### Predicted VDPAU capabilities
+
+The compact report includes a predicted VDPAU mask. Run `./build/nvdec_compat --info-only`
+to expand it into profile IDs, levels, maximum macroblock counts, widths and heights.
+The model uses NVDEC0's capability bytes and requires a known decoder class and
+architecture 0x160 or later. Older GPUs such as Pascal use a different VDPAU path.
+
+The table in [report.c](../src/report.c) models the mask at GPU+0x60 in
+`libvdpau_nvidia.so` 615.78.08. The library also checks a second mask at GPU+0x1c
+whose source is unknown. A masked profile has its bit cleared, while a missing
+entry has no bit in the recovered table. Neither result determines which direct
+decode tests run.
+
 ## NVIDIA decode with Intel EGL
 
 Choose the consumer by DRM render node. Check the PCI paths on each machine

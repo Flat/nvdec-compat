@@ -289,7 +289,7 @@ static int run_report(const struct report_options *options)
             failures += rc != -ENOTSUP;
         } else {
             struct gpu_info gpu = {0};
-            report_gpu(&rm, &gpu);
+            report_gpu(&rm, &gpu, info_only);
             const struct rm_profile profile = rm_select_profile(&gpu, version.versionString);
             if (profile.fifo)
                 printf("  RM fifo=%04x decoder=%04x engine=%#x submission=%s\n",

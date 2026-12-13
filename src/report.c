@@ -1,4 +1,5 @@
 #include "report.h"
+#include "nvdec_classes.h"
 #include <stdio.h>
 #include <ctrl/ctrl0080/ctrl0080nvdec.h>
 #include <ctrl/ctrl2080/ctrl2080gsp.h>
@@ -33,7 +34,100 @@ _Static_assert(sizeof(NV2080_CTRL_GPU_GET_NAME_STRING_PARAMS) == 0x44 &&
                offsetof(NV2080_CTRL_GPU_GET_NAME_STRING_PARAMS, gpuNameString.ascii) ==
                offsetof(struct gpu_name_before_595, text.ascii), "R595+ ASCII name prefix");
 
-void report_gpu(const struct rm_device *rm, struct gpu_info *info)
+/* libvdpau_nvidia 615.78.08, profile table at 0x6774c and limits at
+ * 0x1ebd0. Width and height have the same maximum. A zero bit means
+ * there is no entry for this VDPAU profile in the recovered table. */
+static const struct {
+    unsigned id;
+    const char *name;
+    uint32_t bit;
+    unsigned level, dimension, macroblocks;
+} profiles[] = {
+    {   0, "MPEG1",                      0x00000,   0,    0,      0 },
+    {   1, "MPEG2_SIMPLE",               0x00008,   3, 4096,  65536 },
+    {   2, "MPEG2_MAIN",                 0x00008,   3, 4096,  65536 },
+    {   6, "H264_BASELINE",              0x00001,  51, 4096,  65536 },
+    {   7, "H264_MAIN",                  0x00001,  51, 4096,  65536 },
+    {   8, "H264_HIGH",                  0x00001,  51, 4096,  65536 },
+    {   9, "VC1_SIMPLE",                 0x00010,   1, 2048,   8190 },
+    {  10, "VC1_MAIN",                   0x00020,   2, 2048,   8190 },
+    {  11, "VC1_ADVANCED",               0x00040,   4, 2048,   8190 },
+    {  12, "MPEG4_PART2_SP",             0x00080,   3, 2048,   8192 },
+    {  13, "MPEG4_PART2_ASP",            0x00080,   5, 2048,   8192 },
+    {  14, "DIVX4_QMOBILE",              0x00100,   0, 2048,   8192 },
+    {  15, "DIVX4_MOBILE",               0x00100,   0, 2048,   8192 },
+    {  16, "DIVX4_HOME_THEATER",         0x00100,   0, 2048,   8192 },
+    {  17, "DIVX4_HD_1080P",             0x00100,   0, 2048,   8192 },
+    {  18, "DIVX5_QMOBILE",              0x00200,   0, 2048,   8192 },
+    {  19, "DIVX5_MOBILE",               0x00200,   0, 2048,   8192 },
+    {  20, "DIVX5_HOME_THEATER",         0x00200,   0, 2048,   8192 },
+    {  21, "DIVX5_HD_1080P",             0x00200,   0, 2048,   8192 },
+    {  22, "H264_CONSTRAINED_BASELINE",  0x00001,  51, 4096,  65536 },
+    {  23, "H264_EXTENDED",              0x00001,  51, 4096,  65536 },
+    {  24, "H264_PROGRESSIVE_HIGH",      0x00001,  51, 4096,  65536 },
+    {  25, "H264_CONSTRAINED_HIGH",      0x00001,  51, 4096,  65536 },
+    {  26, "H264_HIGH_444_PREDICTIVE",   0x00001,  51, 4096,  65536 },
+    { 100, "HEVC_MAIN",                  0x01000, 153, 8192, 262144 },
+    { 101, "HEVC_MAIN_10",               0x01000, 153, 8192, 262144 },
+    { 102, "HEVC_MAIN_STILL",            0x00000,   0,    0,      0 },
+    { 103, "HEVC_MAIN_12",               0x04000, 153, 8192, 262144 },
+    { 104, "HEVC_MAIN_444",              0x02000, 153, 8192, 262144 },
+    { 105, "HEVC_MAIN_444_10",           0x02000, 153, 8192, 262144 },
+    { 106, "HEVC_MAIN_444_12",           0x02000, 153, 8192, 262144 },
+    {  27, "VP9_PROFILE_0",              0x00800,   1, 8192, 262144 },
+    {  28, "VP9_PROFILE_1",              0x00000,   0,    0,      0 },
+    {  29, "VP9_PROFILE_2",              0x08000,   1, 8192, 262144 },
+    {  30, "VP9_PROFILE_3",              0x00000,   0,    0,      0 },
+    { 107, "AV1_MAIN",                   0x10000,  16, 8192, 262144 },
+    { 108, "AV1_HIGH",                   0x00000,   0,    0,      0 },
+    { 109, "AV1_PROFESSIONAL",           0x00000,   0,    0,      0 },
+};
+
+/* GPU init at 0x2c3xx builds the mask at GPU+0x60. The additional
+ * GPU+0x1c filter is unknown. Never use these estimates to gate tests. */
+static uint32_t decoder_mask(uint32_t arch, const NvU8 *caps)
+{
+    uint32_t mask = 0xffd;
+    if (caps[2] & 1)
+        mask &= ~1u;  /* H.264 */
+    if (!(caps[1] & 1))
+        mask |= 0x7000;  /* HEVC */
+    if ((caps[0] & 1) && (caps[4] & 0x10))
+        mask |= 0x8000;  /* VP9 profile 2 */
+    if (arch > NV2080_CTRL_MC_ARCH_INFO_ARCHITECTURE_GA100)
+        mask |= 0x10000;  /* AV1 Main */
+    return mask;
+}
+
+static void report_profiles(const struct gpu_info *info, const NvU8 *caps, bool details)
+{
+    uint32_t arch = info->arch.architecture;
+    bool have_decoder = false;
+    for (unsigned i = 0; i < info->classes.numClasses; ++i)
+        have_decoder |= decoder_class(info->classes.classList[i]);
+    if (!have_decoder || arch < NV2080_CTRL_MC_ARCH_INFO_ARCHITECTURE_TU100) {
+        if (details)
+            puts("  VDPAU prediction unavailable (requires a known NVDEC class and architecture >= 0x160)");
+        return;
+    }
+
+    uint32_t mask = decoder_mask(arch, caps);
+    printf("  VDPAU predicted mask=0x%05x (GPU+0x60 only)\n", mask);
+    if (!details)
+        return;
+
+    puts("   ID  VDPAU profile             level  max MBs  width height");
+    for (size_t i = 0; i < sizeof profiles / sizeof *profiles; ++i) {
+        printf("  %3u  %-25s", profiles[i].id, profiles[i].name);
+        if (profiles[i].bit & mask)
+            printf(" %5u %8u %6u %6u\n", profiles[i].level, profiles[i].macroblocks,
+                   profiles[i].dimension, profiles[i].dimension);
+        else
+            puts(profiles[i].bit ? " masked" : " no table entry");
+    }
+}
+
+void report_gpu(const struct rm_device *rm, struct gpu_info *info, bool details)
 {
     const nv_ioctl_card_info_t *card = &rm->card;
     const nv_pci_info_t *pci = &card->pci_info;
@@ -110,5 +204,8 @@ void report_gpu(const struct rm_device *rm, struct gpu_info *info)
             for (unsigned j = 0; j < sizeof caps.capsTbl; ++j)
                 printf("%02x", caps.capsTbl[j]);
         putchar('\n');
+        /* The VDPAU model uses instance zero for the device-wide mask. */
+        if (!rc && caps.instanceId == 0)
+            report_profiles(info, caps.capsTbl, details);
     }
 }

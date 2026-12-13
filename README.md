@@ -30,15 +30,15 @@ vaapi-nvidia-driver/
 ├── vdpau-va-driver-vp9/      # Reference: An open source VA-API implementation that uses VDPAU to decode video. This project is no longer usable on modern systems due to the lack of DMA-BUF support.
 ├── open-gpu-kernel-modules/  # Reference: The NVIDIA open source driver source code.
 ├── samples/                  # Reference: A set of video files in various codecs.
-├── nvrm.c                    # Wrapper for Core RM API
-├── nvdec_info.c              # Sample vdpauinfo implementation using nvrm.
+├── src/rm.c                  # Core RM API wrapper
+├── src/report.c              # GPU inventory and VDPAU capability predictions
 ├── src/decode/              # Codec-specific compat tests
 ├── src/trace/               # Batch capture script and RM ioctl tracer
 ├── Makefile                  # Build config
 └── README.md                 # This documentation
 
 ```
-Run `make` to build the compatibility app and preload tracer in `build/`. The older standalone experiments remain in the repository as reference code.
+Run `make` to build the compatibility app and preload tracer in `build/`. Run `./build/nvdec_compat --info-only` to see the predicted VDPAU profile limits without submitting decode tests.
 
 Capture a set of VDPAU runs with the [batch tracer](docs/nvdec-compat.md#capture-a-vdpau-trace).
 The first command uses FFmpeg on the generated videos. The second uses mpv on two files.
@@ -618,8 +618,8 @@ int main(void)
 
 ## 12. References
 
-- **nvrm.c** - Core RM API wrapper
-- **nvdec_info.c** - Decoder capability queries
+- **src/rm.c** - Core RM API wrapper
+- **src/report.c** - Decoder capability queries
 - **vdpauinfo-trace.log** - Captured ioctl sequences from libvdpau
 - **decode.log** - Decoder operation logs
 - **Makefile** - Build configuration
