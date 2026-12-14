@@ -197,7 +197,7 @@ if "$av1_variants"; then
     "$ffmpeg" -v error -nostdin -y -c:v libdav1d -i "$dir/$name.ivf" \
         -fps_mode passthrough -pix_fmt nv12 -f rawvideo "$dir/$name.raw"
 
-    # A shorter lookahead produces displayed temporal updates in a chain.
+    # A shorter lookahead encourages temporal updates. Chaining varies with libaom.
     name=av1-segmentation-temporal
     "$ffmpeg" -v error -nostdin -y -f lavfi -i 'testsrc2=size=640x360:rate=30' \
         -frames:v 20 -an -threads 4 -g 20 -pix_fmt yuv420p -c:v libaom-av1 \

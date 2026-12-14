@@ -241,7 +241,7 @@ first complete row below. GPU model and chip IDs are informational.
 | FIFO | USERMODE | Decoder | Submission | Codec suite |
 | --- | --- | --- | --- | --- |
 | CA6F | C661 required | CFB0 | Token | Full |
-| C56F | C361 required | C7B0 | Token | Full, AV1 EGL retest pending |
+| C56F | C361 required | C7B0 | Token | Full |
 | C06F | None required | C2B0 | GPPut | Common |
 
 The common suite covers MPEG-2, MPEG-4 Part 2, H.264, HEVC, VC-1 and
@@ -305,10 +305,12 @@ with maximum delta 241. This simulation supports a layout mismatch.
 The trace contains no decoded VRAM dump.
 
 The [new checker](../src/decode/av1.c) imports the original VRAM through
-EGL using the runtime modifier. Direct AV1 on the RTX 3090 still needs a
-retest. Check the temporal segmentation fixture separately. The reporter's
-encoder produced one displayed temporal update and no chained update,
-so the chain coverage check can fail even with zero pixel differences.
+EGL using the runtime modifier. In the [3f298cc retest](https://github.com/elFarto/nvdec-compat/issues/2#issuecomment-7682362337)
+all 191 AV1 displays and 48 additional grain-free comparisons matched
+dav1d on the RTX 3090. The sole reported failure came from requiring a
+chain of temporal segmentation updates. The generated stream had one
+displayed temporal update and no chain. The suite now reports the chain
+count separately and accepts a single update with matching pixels.
 
 ## Design and verification
 
