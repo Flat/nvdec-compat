@@ -19,6 +19,20 @@ static int traced_decode_picture(void *decoder, void *picture)
     return result;
 }
 
+/* Post-processing may be deferred until the client requests an output. */
+typedef int (*map_frame_fn)(void *, int, unsigned long long *, unsigned *, void *);
+static _Atomic(map_frame_fn) map_frame;
+
+static int traced_map_frame(void *decoder, int index, unsigned long long *ptr,
+                            unsigned *pitch, void *params)
+{
+    int result = map_frame(decoder, index, ptr, pitch, params);
+    int saved = errno;
+    submission_after_map(result);
+    errno = saved;
+    return result;
+}
+
 void *dlsym(void *handle, const char *name)
 {
     /* Original x86-64 glibc symbol, including on glibc >= 2.34. */
@@ -27,6 +41,10 @@ void *dlsym(void *handle, const char *name)
     if (fn && !strcmp(name, "cuvidDecodePicture")) {
         decode_picture = fn;
         return traced_decode_picture;
+    }
+    if (fn && !strcmp(name, "cuvidMapVideoFrame64")) {
+        map_frame = fn;
+        return traced_map_frame;
     }
     return fn;
 }

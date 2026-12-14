@@ -1,10 +1,13 @@
 #define _GNU_SOURCE
 #include "submission.h"
+#include "rm_layout.h"
+#include <class/cla06f.h>
 
 #include <fcntl.h>
 #include <inttypes.h>
 #include <pthread.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,7 +40,7 @@ struct picture_methods {
     unsigned codec;
 };
 struct fifo {
-    uint32_t client, channel, decoder, entries, userd, put, instance;
+    uint32_t client, channel, decoder, cls, entries, userd, put, instance;
     uint64_t ring, userd_offset;
     uint64_t seen[MAX_ENTRIES];
     struct picture_methods subchannel[8];
@@ -47,6 +50,7 @@ static struct gpu_map gpu[MAX_MAPS];
 static struct fifo fifos[MAX_CHANNELS];
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static unsigned captures, renders;
+static atomic_bool split_video;
 
 
 static uint32_t word(const uint8_t *buf, size_t offset)
@@ -118,45 +122,50 @@ static void forget_object(uint32_t client, uint32_t handle)
         }
 }
 
-/* Pre-R610 alloc_channel.h predates hHandleVASpace. params_size can be a
- * snapshot length when RM infers the allocation size from the class. */
-static bool channel_uses_580_layout(const uint8_t *out, size_t size)
+_Static_assert(offsetof(NvA06FControl, GPPut) == offsetof(Nvca6fControl, GPPut),
+               "Kepler and newer channels share GPPut");
+
+const char *video_class_name(uint32_t cls)
 {
-    uint32_t declared = size == 48 ? word(out, 32) : size == 32 ? word(out, 24) : 0;
-    if (declared)
-        return rm_channel_uses_580(0, declared);
-    FILE *version = fopen("/sys/module/nvidia/version", "r");
-    if (!version)
-        return false;
-    unsigned branch = 0;
-    int parsed = fscanf(version, "%u", &branch);
-    fclose(version);
-    return parsed == 1 && rm_channel_uses_580(branch, 0);
+    switch (cls) {
+    case GK104_MSVLD: return "MSVLD";
+    case GK104_MSPDEC: return "MSPDEC";
+    case GF100_MSPPP: return "MSPPP";
+    default: return decoder_class(cls) ? "NVDEC" : "";
+    }
 }
 
-void submission_ioctl(unsigned nr, const uint8_t *out, size_t size,
+static void attach_engine(uint32_t client, uint32_t channel, uint32_t handle, uint32_t cls)
+{
+    if (!*video_class_name(cls))
+        return;
+    for (unsigned i = 0; i < MAX_CHANNELS; ++i)
+        if (fifos[i].entries && fifos[i].client == client && fifos[i].channel == channel) {
+            fifos[i].decoder = handle;
+            fifos[i].cls = cls;
+            if (!decoder_class(cls))
+                split_video = true;
+            break;
+        }
+}
+
+void submission_ioctl(unsigned branch, unsigned nr, const uint8_t *out, size_t size,
                       const uint8_t *params, size_t params_size)
 {
     if (size < 16)
         return;
     uint32_t client = word(out, 0);
+    struct alloc_layout alloc = alloc_layout(size, branch);
+    unsigned map_va = dma_map_va(size), unmap_status = dma_unmap_status(size);
     pthread_mutex_lock(&lock);
-    if (nr == 0x2b && (size == 32 || size == 40 || size == 48)) {
-        /* The 40-byte envelope had two status offsets. Successful allocations
-         * in either version have both words zero. */
-        uint32_t status = size == 32 ? word(out, 28) : size == 40 ?
-                          word(out, 32) | word(out, 36) : word(out, 40);
+    if (nr == 0x2b && alloc.status && !word(out, alloc.status)) {
         uint32_t cls = word(out, 12), handle = word(out, 8);
-        if (!status && cls == NV01_DEVICE_0 &&
+        if (cls == NV01_DEVICE_0 &&
             params_size >= offsetof(NV0080_ALLOC_PARAMETERS, deviceId) + 4) {
             remember_owner(client, handle, word(params, offsetof(NV0080_ALLOC_PARAMETERS, deviceId)));
-        } else if (!status && cls == KEPLER_CHANNEL_GROUP_A) {
+        } else if (cls == KEPLER_CHANNEL_GROUP_A) {
             remember_owner(client, handle, device_instance(client, word(out, 4)));
-        } else if (!status && decoder_class(cls)) {
-            for (unsigned i = 0; i < MAX_CHANNELS; ++i)
-                if (fifos[i].entries && fifos[i].client == client && fifos[i].channel == word(out, 4))
-                    fifos[i].decoder = handle;
-        } else if (!status && (cls & 0xff) == 0x6f &&
+        } else if ((cls & 0xff) == 0x6f &&
                    params_size >= offsetof(NV_CHANNEL_ALLOC_PARAMS, gpFifoEntries) + 4) {
             uint32_t entries = word(params, offsetof(NV_CHANNEL_ALLOC_PARAMS, gpFifoEntries));
             for (unsigned i = 0; entries && entries <= MAX_ENTRIES && i < MAX_CHANNELS; ++i)
@@ -164,12 +173,16 @@ void submission_ioctl(unsigned nr, const uint8_t *out, size_t size,
                     fifos[i] = (struct fifo){ .client = client, .channel = handle, .entries = entries,
                         .instance = device_instance(client, word(out, 4)),
                         .ring = quad(params, offsetof(NV_CHANNEL_ALLOC_PARAMS, gpFifoOffset)) };
-                    bool old = channel_uses_580_layout(out, size);
+                    unsigned declared = alloc.params_size ? word(out, alloc.params_size) : 0;
+                    /* Older channels share the pre-R610 USERD prefix. */
+                    bool old = (branch && branch < 580) || rm_channel_uses_580(branch, declared);
                     size_t memory = old ? offsetof(struct rm_channel_580, hUserdMemory) :
                                           offsetof(NV_CHANNEL_ALLOC_PARAMS, hUserdMemory);
                     size_t offset = old ? offsetof(struct rm_channel_580, userdOffset) :
                                           offsetof(NV_CHANNEL_ALLOC_PARAMS, userdOffset);
-                    if (params_size >= offset + 8) {
+                    if (cls == KEPLER_CHANNEL_GPFIFO_A)
+                        fifos[i].userd = handle;
+                    else if (params_size >= offset + 8) {
                         fifos[i].userd = word(params, memory);
                         fifos[i].userd_offset = quad(params, offset);
                     }
@@ -179,7 +192,14 @@ void submission_ioctl(unsigned nr, const uint8_t *out, size_t size,
                         fifos[i].subchannel[j].codec = UINT32_MAX;
                     break;
                 }
+        } else {
+            attach_engine(client, word(out, 4), handle, cls);
         }
+    } else if (nr == 0x2a && size >= 32 && !word(out, 28) &&
+               word(out, 8) == 0x906f0101 && params_size >= 16) {
+        /* R470 queries the bound object's handle, class, hardware class
+         * and engine on each channel. This also identifies indirect binds. */
+        attach_engine(client, word(out, 4), word(params, 0), word(params, 8));
     } else if (nr == 0x27 && size >= 52 && !word(out, 40) && quad(out, 32) != UINT64_MAX) {
         remember_cpu(client, word(out, 8), (int)word(out, 48), 0, quad(out, 32) + 1, 0);
     } else if (nr == 0x4e && size >= 52 && !word(out, 40)) {
@@ -187,14 +207,14 @@ void submission_ioctl(unsigned nr, const uint8_t *out, size_t size,
         if (page > 0)
             remember_cpu(client, word(out, 8), (int)word(out, 48), quad(out, 16),
                          quad(out, 24), quad(out, 32) % (unsigned long)page);
-    } else if (nr == 0x57 && size >= 60 && !word(out, 56)) {
+    } else if (nr == 0x57 && map_va && !word(out, map_va + 8)) {
         for (unsigned i = 0; i < MAX_MAPS; ++i)
             if (!gpu[i].length) {
-                gpu[i] = (struct gpu_map){ client, word(out, 12), quad(out, 48),
+                gpu[i] = (struct gpu_map){ client, word(out, 12), quad(out, map_va),
                                           quad(out, 16), quad(out, 24) };
                 break;
             }
-    } else if (nr == 0x58 && size >= 44 && !word(out, 40)) {
+    } else if (nr == 0x58 && unmap_status && !word(out, unmap_status)) {
         for (unsigned i = 0; i < MAX_MAPS; ++i)
             if (gpu[i].client == client && gpu[i].va == quad(out, 24))
                 gpu[i].length = 0;
@@ -308,13 +328,31 @@ static void decode_methods(FILE *f, struct fifo *fifo, const uint32_t *words, un
         uint32_t header = words[i++];
         unsigned opcode = header >> 29, method = (header & 0x1fff) * 4;
         unsigned n = (header >> 16) & 0x1fff, s = (header >> 13) & 7;
-        if (!header || opcode == 4)
+        if (!header)
             continue;
-        if ((opcode != 1 && opcode != 3 && opcode != 5) || n > count - i)
+        unsigned immediate = n;
+        if (opcode == 4)
+            n = 0;
+        else if ((opcode != 1 && opcode != 3 && opcode != 5) || n > count - i)
             break;
-        for (unsigned j = 0; j < n; ++j) {
+        for (unsigned j = 0; j < (opcode == 4 ? 1 : n); ++j) {
             unsigned m = method + (opcode == 1 ? j * 4 : opcode == 5 && j ? 4 : 0);
-            uint32_t value = words[i + j];
+            uint32_t value = opcode == 4 ? immediate : words[i + j];
+            /* Nouveau nvc0_video_{bsp,vp,ppp}.c. MSPPP programs surfaces
+             * directly. Its 0x710 is not a picture parameter pointer. */
+            if (fifo->cls == GF100_MSPPP)
+                continue;
+            if (fifo->cls == GK104_MSVLD || fifo->cls == GK104_MSPDEC) {
+                bool bsp = fifo->cls == GK104_MSVLD;
+                if (m == (bsp ? 0x400 : 0x710))
+                    sub[s].setup = (uint64_t)value << 8;
+                if (m == 0x300 && sub[s].setup) {
+                    dump_buffer(f, fifo->client, "picture setup", sub[s].setup, 1024,
+                                bsp ? "MSVLD-window" : "MSPDEC-window");
+                    sub[s].setup = 0;
+                }
+                continue;
+            }
             if (m == NVC9B0_SET_CONTROL_PARAMS)
                 sub[s].codec = value & 15;
             if (m == NVC9B0_SET_DRV_PIC_SETUP_OFFSET && (opcode != 3 || j == 0))
@@ -366,7 +404,7 @@ static void decode_methods(FILE *f, struct fifo *fifo, const uint32_t *words, un
     }
 }
 
-void submission_snapshot(unsigned status)
+static void snapshot(unsigned status, bool after_map)
 {
     const char *path = getenv("RMTRACE_NVDEC");
     if (!path)
@@ -376,25 +414,27 @@ void submission_snapshot(unsigned status)
     if (!f)
         return;
     pthread_mutex_lock(&lock);
-    ++renders;
+    if (!after_map)
+        ++renders;
+    unsigned capture_limit = split_video ? 3 * MAX_CAPTURES : MAX_CAPTURES;
     bool channel_found = false;
-    for (unsigned i = 0; i < MAX_CHANNELS && captures < MAX_CAPTURES; ++i) {
+    for (unsigned i = 0; i < MAX_CHANNELS && captures < capture_limit; ++i) {
         struct fifo *q = &fifos[i];
-        if (!q->entries || !q->decoder)
+        if (!q->entries || !q->decoder || (after_map && decoder_class(q->cls)))
             continue;
         channel_found = true;
         uint64_t ring[MAX_ENTRIES];
         size_t bytes = q->entries * sizeof *ring;
         if (read_va(q->client, q->ring, ring, bytes) != bytes) {
-            fprintf(f, "render=%u channel=%#x GPFIFO va=%#" PRIx64 " unavailable\n",
-                    renders, q->channel, q->ring);
+            fprintf(f, "render=%u channel=%#x GPFIFO va=%#" PRIx64 " unavailable engine=%s\n",
+                    renders, q->channel, q->ring, video_class_name(q->cls));
             continue;
         }
         uint32_t put;
         bool have_put = read_put(q, &put);
         unsigned start = have_put ? q->put : 0;
         unsigned count_entries = have_put ? (put + q->entries - start) % q->entries : q->entries;
-        for (unsigned k = 0; k < count_entries && captures < MAX_CAPTURES; ++k) {
+        for (unsigned k = 0; k < count_entries && captures < capture_limit; ++k) {
             unsigned j = (start + k) % q->entries;
             uint64_t entry = ring[j], va = entry & UINT64_C(0xfffffffffc);
             unsigned count = (entry >> 42) & 0x1fffff;
@@ -409,9 +449,10 @@ void submission_snapshot(unsigned status)
                 continue;
             q->seen[j] = entry;
             fprintf(f, "submission=%u render=%u status=%u client=%#x channel=%#x "
-                       "decoder=%#x ring_slot=%u va=%#" PRIx64 " dwords=%u source=%s rm-instance=%u\n",
+                       "decoder=%#x ring_slot=%u va=%#" PRIx64 " dwords=%u source=%s rm-instance=%u engine=%s class=%#x%s\n",
                     ++captures, renders, status, q->client, q->channel, q->decoder, j, va, count,
-                    have_put ? "userd-put" : "ring-change", q->instance);
+                    have_put ? "userd-put" : "ring-change", q->instance, video_class_name(q->cls), q->cls,
+                    after_map ? " callback=map" : "");
             for (unsigned k = 0; k < count; ++k)
                 fprintf(f, "%s%08x%s", k % 8 == 0 ? "  " : " ", words[k],
                         k % 8 == 7 || k + 1 == count ? "\n" : "");
@@ -420,12 +461,23 @@ void submission_snapshot(unsigned status)
         if (have_put)
             q->put = put;
     }
-    if (!channel_found && captures < MAX_CAPTURES)
+    if (!after_map && !channel_found && captures < capture_limit)
         fprintf(f, "render=%u status=%u no tracked NVDEC channel\n", renders, status);
-    if (captures == MAX_CAPTURES) {
+    if (captures == capture_limit) {
         fputs("submission capture limit reached\n", f);
         ++captures;
     }
     fclose(f);
     pthread_mutex_unlock(&lock);
+}
+
+void submission_snapshot(unsigned status)
+{
+    snapshot(status, false);
+}
+
+void submission_after_map(unsigned status)
+{
+    if (split_video)
+        snapshot(status, true);
 }

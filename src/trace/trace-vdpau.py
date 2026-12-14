@@ -116,15 +116,25 @@ def capture(args, tracer, video, directory, candidates, ordinal):
     command = client_command(args.client, args.frames, video, args.backend, ordinal)
     status = run(command, directory / "client.log", args.timeout, env)
     submissions = pictures = 0
+    engines = dict.fromkeys(("MSVLD", "MSPDEC", "MSPPP"), 0)
+    setups = dict.fromkeys(("MSVLD", "MSPDEC"), 0)
+    engine = None
     observed = set()
     with nvdec.open("rb") as log:
         for line in log:
             if line.startswith(b"submission="):
                 submissions += 1
+                match = re.search(rb" engine=(MSVLD|MSPDEC|MSPPP)\b", line)
+                engine = match[1].decode() if match else None
+                if engine:
+                    engines[engine] += 1
                 match = re.search(rb" rm-instance=(\d+)\b", line)
                 instance = int(match[1]) if match else 0xffffffff
                 observed.add(instance if instance != 0xffffffff else -1)
-            pictures += bool(SETUP.match(line))
+            elif SETUP.match(line):
+                pictures += 1
+                if engine in setups:
+                    setups[engine] += 1
     rm_bytes = rm.stat().st_size
     # A successful client exit alone can also mean software decoding.
     matches = [gpu for gpu in candidates if observed == {gpu.instance}]
@@ -137,6 +147,10 @@ def capture(args, tracer, video, directory, candidates, ordinal):
         instances = [str(i) if i >= 0 else "unknown" for i in sorted(observed)]
         identity += " observed-rm=" + (",".join(instances) or "none")
     ok = verified and status == 0 and rm_bytes > 0 and submissions > 0 and pictures > 0
+    if any(engines.values()):
+        ok = ok and all(engines.values()) and all(setups.values())
+        identity += "".join(f" {name}={count}" for name, count in engines.items())
+        identity += "".join(f" {name}_setups={count}" for name, count in setups.items())
     line = (f"{directory.name} {'PASS' if ok else 'INCOMPLETE'} {video.name!r} "
             f"exit={status} pushbuffers={submissions} picture_setups={pictures} backend={args.backend} {identity} gpu-verified={int(verified)}")
     (directory / "capture.txt").write_text(

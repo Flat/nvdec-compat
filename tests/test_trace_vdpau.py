@@ -41,6 +41,19 @@ case "$*" in
 esac
 echo "submission=1 rm-instance=$instance" > "$RMTRACE_NVDEC"
 case "$*" in
+    *kepler*.ts*)
+        echo "submission=1 rm-instance=$instance engine=MSVLD" > "$RMTRACE_NVDEC"
+        echo "  picture setup va=0x1 bytes=256" >> "$RMTRACE_NVDEC"
+        echo "submission=2 rm-instance=$instance engine=MSPDEC" >> "$RMTRACE_NVDEC"
+        case "$*" in
+            *unreadable*) echo "  picture setup va=0x2 bytes=0 unavailable" ;;
+            *) echo "  picture setup va=0x2 bytes=256" ;;
+        esac >> "$RMTRACE_NVDEC"
+        case "$*" in
+            *partial*) ;;
+            *) echo "submission=3 rm-instance=$instance engine=MSPPP" >> "$RMTRACE_NVDEC" ;;
+        esac
+        exit 0 ;;
     *mixed.ts*) echo "submission=2 rm-instance=3" >> "$RMTRACE_NVDEC" ;;
     *unknown.ts*) echo "submission=1" > "$RMTRACE_NVDEC" ;;
 esac
@@ -60,6 +73,21 @@ printf '\\n  picture setup va=0x1 bytes=0 unavailable\\n  picture setup va=0x2 b
         return subprocess.run([sys.executable, self.script, "-o", self.archive, *args],
                               env=env,
                               cwd=self.root, capture_output=True, text=True, timeout=6)
+
+    def test_kepler_capture(self):
+        names = ("kepler.ts", "kepler-partial.ts", "kepler-unreadable.ts")
+        for name in names:
+            (self.root / name).touch()
+        result = self.launch("--info-only", *names)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        with tarfile.open(self.archive) as archive:
+            summary = archive.extractfile("capture.txt").read().decode()
+            self.assertIn("PASS 'kepler.ts'", summary)
+            self.assertIn("MSVLD=1 MSPDEC=1 MSPPP=1 MSVLD_setups=1 MSPDEC_setups=1", summary)
+            self.assertIn("INCOMPLETE 'kepler-partial.ts'", summary)
+            self.assertIn("INCOMPLETE 'kepler-unreadable.ts'", summary)
+            self.assertIn("MSPPP=0", summary)
+            self.assertIn("MSPDEC_setups=0", summary)
 
     def test_partial_archive(self):
         for name in ("error.ts", "slow.ts", "empty.ts", "working video.ivf", "reference.nv12"):

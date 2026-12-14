@@ -171,7 +171,8 @@ request size and [reject mismatches](https://github.com/NVIDIA/open-gpu-kernel-m
 added `flags2` and `kindOverride`. This moved `dmaOffset` from 0x28 to
 0x30 and `status` from 0x30 to 0x38. [rm_map_memory_dma](../src/rm.c)
 sends the 64-byte request even for the channel error notifier, before
-decoding starts. The tracer also assumes the newer output offsets.
+decoding starts. The [tracer](../src/trace/rm_layout.h) reads both DMA
+layouts by ioctl size. This does not enable direct submission on older drivers.
 
 | Branches | DMA map bytes | Channel bytes | Memory allocation bytes | DRM GET_DEV_INFO bytes |
 |---|---:|---:|---:|---:|

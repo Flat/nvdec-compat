@@ -188,7 +188,39 @@ to firmware descriptors.
 
 `nvdec.log` contains GPFIFO entries' command words in hexadecimal and picture setup bytes resolved from `SET_DRV_PIC_SETUP_OFFSET`. Each entry identifies the render call, RM client, channel, decoder, ring slot, and GPU address. Capture follows RM mappings and snapshots the NVDEC ring after the VDPAU render or CUVID decode call. It uses the known MPEG-2 or VP8 struct length, or a bounded read ending at the slice-table address or mapping limit for other formats. The log identifies the sizing rule. Setup bytes captured with a mapping window can include adjacent data.
 
-This is a render-time snapshot. GPU-only mappings, unfamiliar channel or packet layouts, overwritten ring entries, and stores after the last callback can limit coverage. The tracer follows USERD PUT when readable and otherwise records changed GPFIFO entries. The fallback can miss identical entries reused after ring wrap. Capture is capped at 256 submissions per process. The archive records inaccessible setup addresses when they can be identified. Direct doorbell stores are outside the snapshot. To enable the same capture when preloading another VDPAU client, set `RMTRACE_NVDEC` to the output log path alongside `RMTRACE_OUT`.
+This is a render-time snapshot. GPU-only mappings, unfamiliar channel or packet layouts, overwritten ring entries, and stores after the last callback can limit coverage. The tracer follows USERD PUT when readable and otherwise records changed GPFIFO entries. The fallback can miss identical entries reused after ring wrap. Capture is capped at 256 submissions per process, or 768 for split video engines. The archive records inaccessible setup addresses when they can be identified. Direct doorbell stores are outside the snapshot. To enable the same capture when preloading another VDPAU client, set `RMTRACE_NVDEC` to the output log path alongside `RMTRACE_OUT`.
+
+### GTX 760 trace on R470
+
+After building and generating the samples, collect the six inputs that
+FFmpeg decoded on the GTX 760 in [issue 3](https://github.com/elFarto/nvdec-compat/issues/3).
+
+```sh
+./build/trace-nvdec --info-only -o gtx760-kepler.tar.gz \
+  samples/compat/h264-ip.h264 samples/compat/mpeg2-ip.ts \
+  samples/compat/mpeg2-ipb.ts samples/compat/mpeg4-ip.m4v \
+  samples/compat/mpeg4-ipb.m4v samples/compat/vc1-ip.vc1
+```
+
+`--info-only` skips the direct decoder suite while retaining GPU identification
+and all six FFmpeg runs. Share the archive even if a capture is incomplete.
+
+The [R470 trace](../src/trace/submission.c) follows three A06F channels.
+The setup methods below are based on Nouveau and await confirmation with
+the proprietary driver. Each setup dump is a window of up to 1 KiB,
+limited by the readable mapping. It may include adjacent data.
+
+| Engine | Class | Capture |
+|---|---|---|
+| [MSVLD](https://github.com/chaotic-cx/mesa-mirror/blob/main/src/gallium/drivers/nouveau/nvc0/nvc0_video_bsp.c) | 0x95b1 | Bitstream commands and picture parameters at method 0x400 |
+| [MSPDEC](https://github.com/chaotic-cx/mesa-mirror/blob/main/src/gallium/drivers/nouveau/nvc0/nvc0_video_vp.c) | 0x95b2 | Reconstruction commands and picture parameters at method 0x710 |
+| [MSPPP](https://github.com/chaotic-cx/mesa-mirror/blob/main/src/gallium/drivers/nouveau/nvc0/nvc0_video_ppp.c) | 0x90b3 | Post-processing commands including plane addresses, without dumping pixels |
+
+The tracer checks for delayed submissions after `cuvidMapVideoFrame64`
+(`callback=map`). For a split-engine capture to pass, `capture.txt` must
+show pushbuffers from all three engines and readable setups from both
+MSVLD and MSPDEC. Direct decoding on R470 remains disabled.
+
 
 ## What the suite exercises
 

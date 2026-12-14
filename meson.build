@@ -120,6 +120,7 @@ abi = executable('rm-abi', 'tests/rm_abi.c',
 )
 test('check-rm-profile', profile_check)
 test('rm-abi', abi)
+test('trace-kepler', executable('trace-kepler', 'tests/trace_kepler.c', link_with: trace_core))
 test('trace-nvdec', find_program('python3'), args: files('tests/test_trace_vdpau.py'))
 runner_check = executable('check-test-runner',
   'tests/test_runner.c', 'src/test_runner.c',
