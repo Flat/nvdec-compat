@@ -216,6 +216,14 @@ limited by the readable mapping. It may include adjacent data.
 | [MSPDEC](https://github.com/chaotic-cx/mesa-mirror/blob/main/src/gallium/drivers/nouveau/nvc0/nvc0_video_vp.c) | 0x95b2 | Reconstruction commands and picture parameters at method 0x710 |
 | [MSPPP](https://github.com/chaotic-cx/mesa-mirror/blob/main/src/gallium/drivers/nouveau/nvc0/nvc0_video_ppp.c) | 0x90b3 | Post-processing commands including plane addresses, without dumping pixels |
 
+On all six inputs in the [second GTX 760 report](https://github.com/elFarto/nvdec-compat/issues/3#issuecomment-7703039499),
+the tracer found the three rings but could not read them. For tracked RM
+mappings, it now retries failed or partial `process_vm_readv` reads through
+a private pipe. This lets the kernel copy readable device memory without
+pinning its pages. The log records the read method for each ring, pushbuffer
+and setup. `no-gpu-map` means the tracer could not resolve the GPU address.
+`no-cpu-map` means it found the allocation but lacks a CPU mapping for that range.
+
 The tracer checks for delayed submissions after `cuvidMapVideoFrame64`
 (`callback=map`). For a split-engine capture to pass, `capture.txt` must
 show pushbuffers from all three engines and readable setups from both

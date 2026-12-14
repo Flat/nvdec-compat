@@ -15,7 +15,7 @@ The tester reports your hardware and driver versions. When the driver branch and
 | Blackwell | GeForce RTX 5080, RTX 5090, B200 | ❓ Untested | — |
 | Ada Lovelace | GeForce RTX 4060, RTX 4070, RTX 4090 | ❓ Untested | — |
 | Hopper | H100, H200 | ❓ Untested | — |
-| Ampere | **GeForce RTX 3090** | ✅ [Verified](docs/rm-portability.md#rtx-3090-direct-retest-and-av1-readback) | GA102 · `620.70.10` |
+| Ampere | **GeForce RTX 3090** | ✅ Verified | GA102 · `620.70.10` |
 | Ampere | GeForce RTX 3060, RTX 3080, A100 | ❓ Untested | — |
 | Turing | GeForce GTX 1660, RTX 2060, RTX 2080 | ❓ Untested | — |
 | Volta | TITAN V, Tesla V100 | ❓ Untested | — |

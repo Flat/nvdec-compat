@@ -3,7 +3,10 @@
 #include "rm_layout.h"
 #include <class/cla06f.h>
 
+#include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <sys/syscall.h>
 #include <inttypes.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -259,12 +262,49 @@ void submission_unmap(const void *addr, size_t length)
     pthread_mutex_unlock(&lock);
 }
 
-static size_t read_va(uint32_t client, uint64_t va, void *out, size_t len)
+/* Some NVIDIA mappings are readable by the client but cannot be pinned
+ * by process_vm_readv. A pipe write copies from userspace without pinning
+ * and still reports EFAULT if the mapping disappeared. Only use this for
+ * bounded reads of tracked RM mappings, never arbitrary ioctl pointers. */
+static size_t read_mapping(void *out, uintptr_t ptr, size_t len, const char **method)
 {
+    struct iovec local = { out, len }, remote = { (void *)ptr, len };
+    ssize_t got = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
+    size_t done = got > 0 ? (size_t)got : 0;
+    *method = "process_vm_readv";
+    if (done == len || (got < 0 && errno != EFAULT && errno != EPERM))
+        return done;
+
+    int fd[2];
+    *method = "pipe";
+    if (pipe2(fd, O_CLOEXEC | O_NONBLOCK))
+        return done;
+    while (done < len) {
+        size_t n = len - done < PIPE_BUF ? len - done : PIPE_BUF;
+        ssize_t sent = syscall(SYS_write, fd[1], (const void *)(ptr + done), n);
+        if (sent <= 0)
+            break;
+        ssize_t copied = syscall(SYS_read, fd[0], (uint8_t *)out + done, sent);
+        if (copied <= 0)
+            break;
+        done += copied;
+        if (copied != sent)
+            break;
+    }
+    /* The interposed close() would take the submission lock again. */
+    syscall(SYS_close, fd[0]);
+    syscall(SYS_close, fd[1]);
+    return done;
+}
+
+static size_t read_va(uint32_t client, uint64_t va, void *out, size_t len, const char **method)
+{
+    *method = "no-gpu-map";
     for (unsigned i = 0; i < MAX_MAPS; ++i) {
         const struct gpu_map *g = &gpu[i];
         if (g->client != client || va < g->va || va - g->va >= g->length)
             continue;
+        *method = "no-cpu-map";
         uint64_t offset = g->offset + (va - g->va);
         for (unsigned j = 0; j < MAX_MAPS; ++j) {
             const struct cpu_map *c = &cpu[j];
@@ -277,10 +317,9 @@ static size_t read_va(uint32_t client, uint64_t va, void *out, size_t len)
                 count = c->length - delta;
             if (count > g->length - (va - g->va))
                 count = g->length - (va - g->va);
-            struct iovec local = { out, count }, remote = { (void *)(c->ptr + delta), count };
-            ssize_t got = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
-            if (got > 0)
-                return (size_t)got;
+            size_t got = read_mapping(out, c->ptr + delta, count, method);
+            if (got)
+                return got;
         }
     }
     return 0;
@@ -297,9 +336,8 @@ static bool read_put(const struct fifo *fifo, uint32_t *put)
             !map->ptr || offset < map->offset || map->length < sizeof *put ||
             offset - map->offset > map->length - sizeof *put)
             continue;
-        struct iovec local = { put, sizeof *put };
-        struct iovec remote = { (void *)(map->ptr + offset - map->offset), sizeof *put };
-        if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == sizeof *put &&
+        const char *method;
+        if (read_mapping(put, map->ptr + (offset - map->offset), sizeof *put, &method) == sizeof *put &&
             *put < fifo->entries)
             return true;
     }
@@ -309,9 +347,10 @@ static bool read_put(const struct fifo *fifo, uint32_t *put)
 static void dump_buffer(FILE *f, uint32_t client, const char *name, uint64_t va, size_t want, const char *sizing)
 {
     uint8_t bytes[MAX_SETUP];
-    size_t got = read_va(client, va, bytes, want);
-    fprintf(f, "  %s va=%#" PRIx64 " bytes=%zu requested=%zu sizing=%s%s\n",
-            name, va, got, want, sizing, got ? "" : " unavailable");
+    const char *method;
+    size_t got = read_va(client, va, bytes, want, &method);
+    fprintf(f, "  %s va=%#" PRIx64 " bytes=%zu requested=%zu read=%s sizing=%s%s\n",
+            name, va, got, want, method, sizing, got ? "" : " unavailable");
     for (size_t i = 0; i < got; ++i) {
         if (i % 16 == 0)
             fprintf(f, "    %04zx:", i);
@@ -425,15 +464,18 @@ static void snapshot(unsigned status, bool after_map)
         channel_found = true;
         uint64_t ring[MAX_ENTRIES];
         size_t bytes = q->entries * sizeof *ring;
-        if (read_va(q->client, q->ring, ring, bytes) != bytes) {
-            fprintf(f, "render=%u channel=%#x GPFIFO va=%#" PRIx64 " unavailable engine=%s\n",
-                    renders, q->channel, q->ring, video_class_name(q->cls));
+        const char *ring_method;
+        size_t got = read_va(q->client, q->ring, ring, bytes, &ring_method);
+        if (got != bytes) {
+            fprintf(f, "render=%u channel=%#x GPFIFO va=%#" PRIx64 " unavailable engine=%s read=%s bytes=%zu/%zu\n",
+                    renders, q->channel, q->ring, video_class_name(q->cls), ring_method, got, bytes);
             continue;
         }
         uint32_t put;
         bool have_put = read_put(q, &put);
         unsigned start = have_put ? q->put : 0;
         unsigned count_entries = have_put ? (put + q->entries - start) % q->entries : q->entries;
+        bool logged_failure = false;
         for (unsigned k = 0; k < count_entries && captures < capture_limit; ++k) {
             unsigned j = (start + k) % q->entries;
             uint64_t entry = ring[j], va = entry & UINT64_C(0xfffffffffc);
@@ -445,13 +487,21 @@ static void snapshot(unsigned status, bool after_map)
             if (!have_put && q->seen[j] == entry)
                 continue;
             uint32_t words[MAX_WORDS];
-            if (read_va(q->client, va, words, count * 4) != count * 4)
+            const char *method;
+            got = read_va(q->client, va, words, count * 4, &method);
+            if (got != count * 4) {
+                if (!logged_failure)
+                    fprintf(f, "render=%u channel=%#x pushbuffer va=%#" PRIx64
+                               " unavailable engine=%s read=%s bytes=%zu/%u\n",
+                            renders, q->channel, va, video_class_name(q->cls), method, got, count * 4);
+                logged_failure = true;
                 continue;
+            }
             q->seen[j] = entry;
             fprintf(f, "submission=%u render=%u status=%u client=%#x channel=%#x "
-                       "decoder=%#x ring_slot=%u va=%#" PRIx64 " dwords=%u source=%s rm-instance=%u engine=%s class=%#x%s\n",
+                       "decoder=%#x ring_slot=%u va=%#" PRIx64 " dwords=%u ring-read=%s pb-read=%s source=%s rm-instance=%u engine=%s class=%#x%s\n",
                     ++captures, renders, status, q->client, q->channel, q->decoder, j, va, count,
-                    have_put ? "userd-put" : "ring-change", q->instance, video_class_name(q->cls), q->cls,
+                    ring_method, method, have_put ? "userd-put" : "ring-change", q->instance, video_class_name(q->cls), q->cls,
                     after_map ? " callback=map" : "");
             for (unsigned k = 0; k < count; ++k)
                 fprintf(f, "%s%08x%s", k % 8 == 0 ? "  " : " ", words[k],
