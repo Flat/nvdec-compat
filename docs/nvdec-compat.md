@@ -236,17 +236,34 @@ varied by codec.
 | MPEG-2 | 1 | `0x600` | 37 |
 | MPEG-4 Part 2 | 4 | `0xe00` | 28 |
 
-Build `1fc4913` captured all 89 MSPDEC setups and only the 12 H.264
-MSVLD setups. The other three MSVLD methods are inferred from the commands
-and still need a new capture to check the pointed-to bytes. Each fixture
-included four MSPPP initialization submissions without a per-picture
-MSPPP execute. A nonzero MSPPP count alone does not establish that the
-driver post-processed any frames.
+The [fourth GTX 760 report](https://github.com/elFarto/nvdec-compat/issues/3#issuecomment-7704032515)
+on driver `470.256.02` with build `9b4f8d3` captured all six supported
+fixtures. Every one of the 89 picture submissions had a readable 1 KiB
+window at both the codec-specific MSVLD address and the MSPDEC address
+(178 dumps). The two stages had matching render numbers. The
+remaining 20 fixtures were AV1, HEVC, VP8 and VP9. FFmpeg reported
+`format supported: no` for each of them.
+
+For MPEG-2 and MPEG-4 Part 2 the first two little-endian 16-bit values
+at the MSVLD address were 640 and 368, consistent with a 640×360 picture
+padded to macroblocks. For VC-1 they were 320 and 240. The MPEG-2 MSPDEC
+window started with 40 and 23, the same padded dimensions in macroblocks.
+The first 256 bytes of each MSPDEC dump matched the corresponding bytes
+from build `1fc4913` across all 89 pictures. Some later bytes differed.
+The 1 KiB dump length should not be taken as the descriptor size.
+
+Each fixture included four MSPPP initialization submissions without a
+per-picture MSPPP execute. A nonzero MSPPP count alone does not establish
+that the driver post-processed any frames.
 
 The tracer checks for delayed submissions after `cuvidMapVideoFrame64`
 (`callback=map`). For a split-engine capture to pass, `capture.txt` must
 show pushbuffers from all three engines and readable setups from both
-MSVLD and MSPDEC. Direct decoding on R470 remains disabled.
+MSVLD and MSPDEC. The [GK104 direct decoder](rm-portability.md#mpeg-2-on-kepler)
+runs the two MPEG-2 fixtures and [H.264 I/P](h264-nvdec.md#kepler-on-r470) on R470. It checks NV12 by reading the surfaces
+in display order. It does not need DRM preflight or an EGL display. A run
+with all three fixtures passing reports `PARTIAL` because the other 23 decoder
+tests are outside the profile.
 
 
 ## What the suite exercises
@@ -290,7 +307,7 @@ On GP106 the five VP9 Profile 0 cases always use host parsing and native NV12 EG
 
 On a graphical desktop, run `./build/nvdec_compat --vp9-show-mismatch` to open a window for the first mismatched frame of each moving VP9 fixture. Native EGL RGB is on the left and the same frame from libvpx is on the right. The window title identifies the format and zero-based display-frame index. Close the window or press Escape to continue. The test still reports the original pixel differences and its exit status.
 
-GB205 on `615.78.08` and `620.85.02` with CA6F/C661/CFB0 runs the full suite. GP106 on `580.196.11` with C06F/C2B0 runs MPEG-2, MPEG-4 Part 2, H.264, HEVC, 8-bit VP9, VC-1 and the synthetic DMA-BUF checks. Both require NVDEC0. See the [trace comparison and hardware results](rm-portability.md#mpeg-2-on-pascal-and-blackwell). Other configurations report inventory only. Missing fixtures or an unavailable DRM node are shown as skips. The process exits nonzero for a failed test, a failed inventory operation, or no matching GPU. An EGL rejection of a pair the driver did not advertise is reported as a compatibility result.
+GB205 on `615.78.08` and `620.85.02` with CA6F/C661/CFB0 runs the full suite. GP106 on `580.196.11` with C06F/C2B0 runs MPEG-2, MPEG-4 Part 2, H.264, HEVC, 8-bit VP9, VC-1 and the synthetic DMA-BUF checks. Both require NVDEC0. See the [trace comparison and hardware results](rm-portability.md#mpeg-2-on-pascal-and-blackwell). GK104 on R470 runs MPEG-2 and H.264 with NV12 readback. See [profile selection](rm-portability.md#profile-selection) for other configurations. Missing fixtures or an unavailable DRM node are shown as skips. The process exits nonzero for a failed test, a failed inventory operation, or no matching GPU. An EGL rejection of a pair the driver did not advertise is reported as a compatibility result.
 
 For exact MPEG-2, MPEG-4 Part 2, H.264, HEVC, VC-1 and VP9 Profile 0 comparisons on a machine with a working VDPAU X display, generate hardware references and select them explicitly.
 

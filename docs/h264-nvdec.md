@@ -16,6 +16,42 @@ To generate the VDPAU reference on a system with a working VDPAU display, run th
 ./build/nvdec_compat --vdpau-reference
 ```
 
+## Kepler on R470
+
+The GTX 760 (GK104, driver 470.256.02) uses the same Annex B parser and
+reference tracking as newer GPUs. Its [split decoder](../src/decode/h264_kepler.c)
+submits separately to MSVLD and MSPDEC on the two [A06F channels](rm-portability.md#mpeg-2-on-kepler).
+The commands follow the [GTX 760 capture](https://github.com/elFarto/nvdec-compat/issues/3#issuecomment-7704032515).
+Nouveau's [bitstream](https://github.com/chaotic-cx/mesa-mirror/blob/main/src/gallium/drivers/nouveau/nouveau_vp3_video_bsp.c)
+and [reconstruction](https://github.com/chaotic-cx/mesa-mirror/blob/main/src/gallium/drivers/nouveau/nouveau_vp3_video_vp.c)
+layouts helped identify the fields.
+
+* MSVLD takes the SPS and PPS fields as individual words at the address
+  supplied to method `0x400`. The stream has a three-byte start code,
+  the slice NAL and two padded end-of-stream markers. The single slice
+  starts at offset zero. Methods `0x404` through `0x418` describe the
+  intermediate parameters, ring and macroblock history.
+* MSPDEC takes a 0x220-byte picture setup at method `0x710`. Its first
+  0x30 bytes describe dimensions, pitches, field offsets and scratch sizes.
+  The remaining bytes match the packed flags through the end of the scaling
+  lists in NVIDIA's [nvdec_h264_pic_s](../open-gpu-doc/classes/video/nvdec_drv.h).
+  The decoded picture buffer starts at offset 0x40 and the scaling lists
+  start at 0x140.
+* Two surfaces alternate between destination and short-term reference.
+  The current picture and its co-located motion data use the same slot
+  index. The first three addresses start at `0x72c` and the remaining
+  fourteen at `0x400`. Unused entries point at the current picture.
+  The verifier reads the field-separated NV12 tiles directly from system
+  memory. This path skips EGL and DMA-BUF.
+
+All 12 pictures matched the FFmpeg software and pre-generated VDPAU
+references exactly. A separate FFmpeg CUDA hardware download on the
+GTX 760 matched both references. An additional moving testsrc2 run used
+70 frames and a fixed 35-frame GOP with the same Baseline settings.
+It matched FFmpeg software across four frame number wraps and a second
+IDR. These tests cover one reference and one slice per progressive I/P
+picture. B pictures, multiple references and other profiles remain untested.
+
 ## Pascal and Blackwell traces
 
 The GTX 1060 (GP106, 580.196.11) and RTX 5070 (GB205, 615.78.08) VDPAU captures used the same Annex B input. All 12 pairs of setup dumps matched byte for byte. Each dump spans 768 bytes up to the slice offsets at `+0x300`. The in-tree `nvdec_h264_pic_s` occupies 764 bytes. The remaining four bytes are outside the struct. No earlier descriptor variant was needed for this fixture.

@@ -198,9 +198,28 @@ int rm_sysmem_alloc(int gpu, NvHandle client, NvHandle device, NvHandle mem,
     return rc;
 }
 
-int rm_map_memory_dma(int fd, NvHandle client, NvHandle device, NvHandle dma, NvHandle mem,
+int rm_map_memory_dma(const struct rm_device *rm, NvHandle device, NvHandle dma, NvHandle mem,
                       uint64_t offset, uint64_t size, NvU32 flags, uint64_t *va)
 {
+    NvHandle client = rm->client;
+    int fd = rm->ctl;
+    if (rm->branch == 470) {
+        /* NVOS46 before flags2 and kindOverride. */
+        struct {
+            NvHandle hClient, hDevice, hDma, hMemory;
+            NvU64 offset, length;
+            NvU32 flags;
+            NvU64 dmaOffset;
+            NvU32 status;
+        } legacy = { .hClient = client, .hDevice = device, .hDma = dma, .hMemory = mem,
+                     .offset = offset, .length = size, .flags = flags };
+        _Static_assert(sizeof legacy == 56 && offsetof(typeof(legacy), dmaOffset) == 40,
+                       "R470 DMA map ABI");
+        int rc = rm_ioctl(fd, NV_ESC_RM_MAP_MEMORY_DMA, &legacy, sizeof legacy);
+        if (!rc && !legacy.status)
+            *va = legacy.dmaOffset;
+        return rc ? rc : (int)legacy.status;
+    }
     NVOS46_PARAMETERS args = {
         .hClient = client, .hDevice = device, .hDma = dma, .hMemory = mem,
         .offset = offset, .length = size, .flags = flags,

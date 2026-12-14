@@ -1,0 +1,90 @@
+#include "kepler_video.h"
+#include <string.h>
+#include <sys/mman.h>
+
+_Static_assert(TEST_SURFACE_BYTES <= (unsigned)K_SURFACE_STRIDE, "Kepler surface stride");
+
+int kepler_video_open(struct kepler_video *k, struct channel *bsp, uint64_t *surfaces, unsigned count)
+{
+    enum { H_WORK = 0x70 };
+    size_t size = K_SURFACES + (size_t)count * K_SURFACE_STRIDE;
+    int rc = channel_open_vp(&k->vp, bsp);
+    if (rc) {
+        k->step = k->vp.step;
+        return rc;
+    }
+    k->step = "allocate Kepler workspace";
+    rc = channel_sysmem(bsp, H_WORK, size, &k->memory);
+    if (rc)
+        return rc;
+    k->step = "map Kepler workspace";
+    rc = channel_map(bsp, H_WORK, size, DMA_4KB | DMA_COHERENT, &k->va);
+    if (rc)
+        return rc;
+    if ((k->va & 255) || (k->va + size - 1) >> 40)
+        return -EOVERFLOW;
+    memset(k->memory.ptr, 0, size);
+    for (unsigned i = 0; i < count; ++i)
+        surfaces[i] = k->va + K_SURFACES + i * K_SURFACE_STRIDE;
+    return 0;
+}
+
+void kepler_video_close(struct kepler_video *k)
+{
+    if (k->memory.base)
+        munmap(k->memory.base, k->memory.maplen);
+    channel_close(&k->vp);
+}
+
+/* One complete picture at stream offset zero, followed by two end markers. */
+void kepler_stream_params(struct kepler_video *k, unsigned bytes, unsigned eos)
+{
+    const struct {
+        uint32_t reserved, slice_bytes, reserved2, eos_bytes;
+        uint32_t capacity, start, end, limit;
+    } stream = {
+        .slice_bytes = bytes, .eos_bytes = eos, .capacity = K_STREAM_BYTES,
+        .end = bytes & ~3u, .limit = K_STREAM_BYTES,
+    };
+    memcpy((uint8_t *)k->memory.ptr + K_STREAM_PARAMS, &stream, sizeof stream);
+}
+
+int kepler_video_submit(struct kepler_video *k, struct channel *bsp, unsigned index,
+                        const uint32_t *parse, size_t parse_count,
+                        const uint32_t *reconstruct, size_t reconstruct_count)
+{
+    k->step = "MSVLD parse";
+    int rc = channel_submit_picture(bsp, parse, parse_count, index);
+    if (rc)
+        return rc;
+    k->step = "MSPDEC reconstruction";
+    return channel_submit_picture(&k->vp, reconstruct, reconstruct_count, index);
+}
+
+/* Each plane stores even and odd lines separately in row-major 16x16
+ * byte tiles. Compare directly in display order without a staging image. */
+int kepler_video_compare(const struct kepler_video *k, unsigned slot, FILE *expected,
+                         struct decode_result *result)
+{
+    const uint8_t *base = (const uint8_t *)k->memory.ptr + K_SURFACES + slot * K_SURFACE_STRIDE;
+    uint8_t row[TEST_WIDTH];
+    for (unsigned plane = 0; plane < 2; ++plane) {
+        unsigned height = TEST_HEIGHT >> plane;
+        unsigned field = (TEST_UV_OFFSET / 2) >> plane;
+        const uint8_t *src = base + (plane ? TEST_UV_OFFSET : 0);
+        for (unsigned y = 0; y < height; ++y) {
+            if (fread(row, 1, sizeof row, expected) != sizeof row)
+                return -EIO;
+            unsigned offset = (y & 1) * field + y / 32 * 16 * TEST_WIDTH + (y / 2 % 16) * 16;
+            for (unsigned x = 0; x < TEST_WIDTH; ++x) {
+                int d = src[offset + x / 16 * 256 + x % 16] - row[x];
+                unsigned delta = d < 0 ? -d : d;
+                result->different += delta != 0;
+                if (delta > result->max_delta)
+                    result->max_delta = delta;
+            }
+        }
+    }
+    ++result->frames;
+    return 0;
+}

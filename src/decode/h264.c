@@ -1,4 +1,5 @@
 #include "codec.h"
+#include "kepler_video.h"
 #include "dmabuf.h"
 #include "dmabuf_display.h"
 #include <classes/video/nvdec_drv.h>
@@ -23,6 +24,7 @@ enum {
 
 struct h264_run {
     struct channel *channel;
+    struct kepler_video kepler;
     struct decode_result *result;
     struct dmabuf_display *display;
     FILE *expected;
@@ -109,7 +111,8 @@ static int decode_slice(struct h264_run *run, GstH264NalParser *parser, GstH264N
     unsigned poc = 2 * (run->frame_num_offset + slice.frame_num);
 
     uint8_t *scratch = run->scratch.ptr;
-    nvdec_h264_pic_s *desc = (void *)(scratch + SETUP);
+    nvdec_h264_pic_s setup;
+    nvdec_h264_pic_s *desc = run->kepler.memory.ptr ? &setup : (void *)(scratch + SETUP);
     *desc = (nvdec_h264_pic_s) {
         .stream_len = START_BYTES + nal->size + STREAM_PADDING,
         .slice_count = 1,
@@ -158,27 +161,41 @@ static int decode_slice(struct h264_run *run, GstH264NalParser *parser, GstH264N
         };
     }
     memset(desc->WeightScale, 16, sizeof desc->WeightScale);
-    *(uint32_t *)(scratch + SLICES) = 0;
-    memset(scratch + STATUS, 0, sizeof(nvdec_status_s));
-    uint8_t *stream = scratch + STREAM;
-    stream[0] = stream[1] = 0;
-    stream[2] = 1;
-    memcpy(stream + START_BYTES, nal->data + nal->offset, nal->size);
-    memset(stream + START_BYTES + nal->size, 0, STREAM_PADDING);
+    if (run->kepler.memory.ptr) {
+        memset(desc->WeightScale8x8, 16, sizeof desc->WeightScale8x8);
+        int rc = h264_kepler_submit(&run->kepler, run->channel, frame + 1, desc,
+                                    nal->data + nal->offset, nal->size, run->surface_va);
+        if (rc) {
+            run->result->step = run->kepler.step;
+            return rc;
+        }
+    } else {
+        *(uint32_t *)(scratch + SLICES) = 0;
+        memset(scratch + STATUS, 0, sizeof(nvdec_status_s));
+        uint8_t *stream = scratch + STREAM;
+        stream[0] = stream[1] = 0;
+        stream[2] = 1;
+        memcpy(stream + START_BYTES, nal->data + nal->offset, nal->size);
+        memset(stream + START_BYTES + nal->size, 0, STREAM_PADDING);
 
-    run->result->step = "submit/wait H.264 picture";
-    int rc = submit_picture(run, frame + 1);
-    if (rc)
-        return rc;
-    run->result->step = "check H.264 firmware status";
-    const nvdec_status_s *status = (const void *)(scratch + STATUS);
-    if (status->mbs_correctly_decoded != (unsigned)(desc->PicWidthInMbs * desc->FrameHeightInMbs) ||
-        status->mbs_in_error || status->error_status)
-        return -EIO;
+        run->result->step = "submit/wait H.264 picture";
+        int rc = submit_picture(run, frame + 1);
+        if (rc)
+            return rc;
+        run->result->step = "check H.264 firmware status";
+        const nvdec_status_s *status = (const void *)(scratch + STATUS);
+        if (status->mbs_correctly_decoded != (unsigned)(desc->PicWidthInMbs * desc->FrameHeightInMbs) ||
+            status->mbs_in_error || status->error_status)
+            return -EIO;
+    }
     run->last_slot = slot;
     run->last_frame_num = slice.frame_num;
     run->have_reference = true;
     ++run->result->types[idr ? 1 : 2];
+    if (run->kepler.memory.ptr) {
+        run->result->step = "compare H.264 NV12";
+        return kepler_video_compare(&run->kepler, slot, run->expected, run->result);
+    }
     return dmabuf_display_compare(run->display, slot, H_SURFACE + slot, run->expected, run->result);
 }
 
@@ -247,25 +264,34 @@ int h264_test(struct channel *channel, const char *dir, const char *sample, cons
         goto done;
     }
 
-    CHECK(channel_sysmem(channel, H_SCRATCH, SCRATCH_BYTES, &run.scratch), "allocate H.264 scratch");
-    memset(run.scratch.ptr, 0, SCRATCH_BYTES);
-    CHECK(channel_map(channel, H_SCRATCH, SCRATCH_BYTES, DMA_4KB | DMA_COHERENT, &run.scratch_va),
-          "map H.264 scratch");
-    for (unsigned i = 0; i < SURFACES; ++i) {
-        CHECK(dmabuf_alloc_vram(channel->rm, H_SURFACE + i, SURFACE_BYTES), "allocate H.264 VRAM");
-        CHECK(channel_map(channel, H_SURFACE + i, SURFACE_BYTES, DMA_DEFER_TLB | DMA_4KB, &run.surface_va[i]),
-              "map H.264 VRAM");
-    }
-    CHECK(channel_invalidate(channel), "invalidate H.264 GPU TLB");
-    CHECK(dmabuf_display_open(&run.display, channel, TEST_WIDTH, TEST_HEIGHT,
+    if (channel->profile->reconstruction_class) {
+        rc = kepler_video_open(&run.kepler, channel, run.surface_va, SURFACES);
+        if (rc) {
+            result->step = run.kepler.step;
+            goto done;
+        }
+    } else {
+        CHECK(channel_sysmem(channel, H_SCRATCH, SCRATCH_BYTES, &run.scratch), "allocate H.264 scratch");
+        memset(run.scratch.ptr, 0, SCRATCH_BYTES);
+        CHECK(channel_map(channel, H_SCRATCH, SCRATCH_BYTES, DMA_4KB | DMA_COHERENT, &run.scratch_va),
+              "map H.264 scratch");
+        for (unsigned i = 0; i < SURFACES; ++i) {
+            CHECK(dmabuf_alloc_vram(channel->rm, H_SURFACE + i, SURFACE_BYTES), "allocate H.264 VRAM");
+            CHECK(channel_map(channel, H_SURFACE + i, SURFACE_BYTES, DMA_DEFER_TLB | DMA_4KB, &run.surface_va[i]),
+                  "map H.264 VRAM");
+        }
+        CHECK(channel_invalidate(channel), "invalidate H.264 GPU TLB");
+        CHECK(dmabuf_display_open(&run.display, channel, TEST_WIDTH, TEST_HEIGHT,
                                   TEST_UV_OFFSET, 8, SURFACES, SURFACE_BYTES,
-                              &result->display_native_modifier, true, false), "open H.264 EGL renderer");
+                                  &result->display_native_modifier, true, false), "open H.264 EGL renderer");
+    }
     rc = decode_stream(&run, data, size);
     if (rc)
         goto done;
     CHECK(!result->types[1] || !result->types[2] ? -EINVAL : 0, "check H.264 I/P coverage");
     CHECK(fgetc(run.expected) != EOF || ferror(run.expected) ? -EIO : 0, "check H.264 reference frame count");
 done:
+    kepler_video_close(&run.kepler);
     dmabuf_display_close(run.display);
     if (run.scratch.base)
         munmap(run.scratch.base, run.scratch.maplen);

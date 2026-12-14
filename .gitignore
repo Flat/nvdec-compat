@@ -66,3 +66,5 @@
 
 # Local compatibility reports from GitHub issues
 /reports/
+/nvidia-vaapi-driver/
+/vdpau-va-driver-vp9/

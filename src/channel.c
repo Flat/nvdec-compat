@@ -102,6 +102,16 @@ int channel_submit_picture(struct channel *c, const uint32_t *words, size_t coun
 {
     enum { DONE = 0x40 };
     uint64_t va = c->fence_va + DONE;
+    if (c->profile->reconstruction_class) {
+        /* Both split engines release this semaphore on EXECUTE=1.
+         * The CUVID value 3 can signal before reconstruction finishes. */
+        const uint32_t execute[] = {
+            PB_INC(SUBCH_KEPLER_VIDEO, NVC9B0_SEMAPHORE_A, 3), va >> 32, (uint32_t)va, value,
+            PB_INC(SUBCH_KEPLER_VIDEO, NVC9B0_EXECUTE, 1), 1,
+        };
+        int rc = submit(c, words, count, execute, sizeof execute / sizeof *execute);
+        return rc ? rc : channel_wait(c, DONE, value);
+    }
     const uint32_t release[] = {
         PB_INC(SUBCH_NVDEC, NVC9B0_SEMAPHORE_A, 3), va >> 32, (uint32_t)va, value,
         PB_INC(SUBCH_NVDEC, NVC9B0_SEMAPHORE_D, 1),
@@ -115,24 +125,28 @@ int channel_submit_picture(struct channel *c, const uint32_t *words, size_t coun
 
 #define CHECK(expr, label) do { c->step = (label); int rc = (expr); if (rc) return rc; } while (0)
 
+enum engine_role { PRIMARY, COPY, RECONSTRUCTION };
+
 static int open_engine(struct channel *c, const struct rm_device *rm, const struct rm_profile *profile,
-                       bool copy)
+                       enum engine_role role)
 {
     *c = (struct channel){ .rm = rm, .profile = profile, .step = "select channel submission" };
     if (!profile || !profile->suite)
         return -ENOTSUP;
     c->video = profile->video;
     const bool doorbell = profile->usermode != 0;
-    NvU32 engine = copy ? NV2080_ENGINE_TYPE_COPY0 : profile->engine;
+    bool copy = role == COPY, vp = role == RECONSTRUCTION;
+    bool split = profile->reconstruction_class != 0;
+    NvU32 engine = copy ? NV2080_ENGINE_TYPE_COPY0 : vp ? NV2080_ENGINE_TYPE_VP : profile->engine;
     /* Independent FIFO resources, shared decoder VA space. */
-    const NvHandle base = copy ? 0x100 : 0;
+    const NvHandle base = role * 0x100;
     NvHandle hClient = rm->client, hDev = rm->device, hSub = rm->subdevice;
     NvHandle hVA = H_VA, h;
     int minor = rm->card.minor_number;
     uint64_t ring_va;
     /* ---- 2. VA space and usermode (doorbell) ---- */
     NV_MEMORY_VIRTUAL_ALLOCATION_PARAMS va_space = {0};
-    if (!copy)
+    if (role == PRIMARY)
         CHECK(rm_alloc(rm, hDev, &hVA, NV01_MEMORY_VIRTUAL, &va_space, 0), "alloc NV01_MEMORY_VIRTUAL");
 
     if (doorbell) {
@@ -148,7 +162,7 @@ static int open_engine(struct channel *c, const struct rm_device *rm, const stru
     CHECK(rm_sysmem_alloc(rm->gpu_fd, hClient, hDev, base + H_ERRMEM, ERROR_NOTIFIER_BYTES,
                            SYS_NONCONTIGUOUS | DRF_DEF(OS02, _FLAGS, _COHERENCY, _WRITE_BACK),
                            &c->errnote), "alloc error notifier");
-    CHECK(rm_map_memory_dma(rm->ctl, hClient, hDev, hVA, base + H_ERRMEM, 0, ERROR_NOTIFIER_BYTES, DMA_COHERENT, &c->err_va), "map error notifier");
+    CHECK(rm_map_memory_dma(rm, hDev, hVA, base + H_ERRMEM, 0, ERROR_NOTIFIER_BYTES, DMA_COHERENT, &c->err_va), "map error notifier");
     NV_CONTEXT_DMA_ALLOCATION_PARAMS error_dma = {
         .flags = DRF_DEF(OS03, _FLAGS, _TYPE, _NOTIFIER) |
                  DRF_DEF(OS03, _FLAGS, _HASH_TABLE, _DISABLE),
@@ -158,7 +172,7 @@ static int open_engine(struct channel *c, const struct rm_device *rm, const stru
     h = base + H_ERRCTX;
     CHECK(rm_alloc(rm, hDev, &h, NV01_CONTEXT_DMA_FROM_MEMORY, &error_dma, 0), "alloc ctx-dma");
 
-    /* ---- 4. push buffer: NV50 virtual range + 64 KiB sysmem mapped into it ---- */
+    /* GK104 maps the push buffer directly into the shared VA space. */
     NV_MEMORY_ALLOCATION_PARAMS pb_virtual = {
         .owner = 0x70757368u, /* 'push' owner tag from the trace. */
         .type = NVOS32_TYPE_DMA,
@@ -169,12 +183,13 @@ static int open_engine(struct channel *c, const struct rm_device *rm, const stru
         .alignment = 0x2000,
     };
     h = base + H_PBVIRT;
-    CHECK(rm_alloc(rm, hDev, &h, NV50_MEMORY_VIRTUAL, &pb_virtual, 0),
-          "alloc push-buffer virtual range");
+    if (!split)
+        CHECK(rm_alloc(rm, hDev, &h, NV50_MEMORY_VIRTUAL, &pb_virtual, 0),
+              "alloc push-buffer virtual range");
     CHECK(rm_sysmem_alloc(rm->gpu_fd, hClient, hDev, base + H_PBMEM, PUSHBUFFER_BYTES,
                            SYS_NONCONTIGUOUS | DRF_DEF(OS02, _FLAGS, _COHERENCY, _WRITE_COMBINE),
                            &c->pb), "alloc push-buffer sysmem");
-    CHECK(rm_map_memory_dma(rm->ctl, hClient, hDev, base + H_PBVIRT, base + H_PBMEM, 0,
+    CHECK(rm_map_memory_dma(rm, hDev, split ? hVA : base + H_PBVIRT, base + H_PBMEM, 0,
                              PUSHBUFFER_BYTES, 0, &c->pb_va), "map push buffer");
     ring_va = c->pb_va + PB_RING_OFF;
     memset(c->pb.ptr, 0, PUSHBUFFER_BYTES);
@@ -207,10 +222,14 @@ static int open_engine(struct channel *c, const struct rm_device *rm, const stru
     CHECK(rm_control(rm->ctl, hClient, base + H_CHAN, NVA06F_CTRL_CMD_BIND, &bind, sizeof bind), "channel bind");
 
     NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS schedule = { .bEnable = NV_TRUE };
-    CHECK(rm_control(rm->ctl, hClient, base + H_CHAN, NVA06F_CTRL_CMD_GPFIFO_SCHEDULE, &schedule, sizeof schedule), "channel schedule");
+    /* R470 predates bSkipEnable and checks the exact control size. */
+    size_t schedule_size = rm->branch == 470 ?
+        offsetof(NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS, bSkipEnable) : sizeof schedule;
+    CHECK(rm_control(rm->ctl, hClient, base + H_CHAN, NVA06F_CTRL_CMD_GPFIFO_SCHEDULE,
+                     &schedule, schedule_size), "channel schedule");
 
     if (!doorbell) {
-        /* RM owns the USERD area on the observed C06F channel. */
+        /* RM owns the USERD area on A06F and C06F channels. */
         CHECK(rm_map_cpu(rm->ctl, minor, hClient, hSub, base + H_CHAN, USERD_BYTES, &c->userd),
               "map channel USERD");
     } else {
@@ -229,6 +248,9 @@ static int open_engine(struct channel *c, const struct rm_device *rm, const stru
             .engineType = engine,
         };
         CHECK(rm_alloc(rm, base + H_CHAN, &h, profile->copy_class, &ce, 0), "alloc copy engine");
+    } else if (split) {
+        CHECK(rm_alloc(rm, base + H_CHAN, &h, vp ? profile->reconstruction_class : profile->decoder,
+                       NULL, 0), "alloc Kepler video object");
     } else {
         NV_NVDEC_ALLOCATION_PARAMETERS decoder = {
             .size = sizeof decoder,
@@ -241,7 +263,7 @@ static int open_engine(struct channel *c, const struct rm_device *rm, const stru
 
     /* ---- 8. fence memory ---- */
     CHECK(rm_sysmem_alloc(rm->gpu_fd, hClient, hDev, base + H_FENCEMEM, FENCE_BYTES, SYS_CACHED, &c->fence), "alloc fence memory");
-    CHECK(rm_map_memory_dma(rm->ctl, hClient, hSub, hVA, base + H_FENCEMEM, 0, FENCE_BYTES, DMA_4KB | DMA_COHERENT, &c->fence_va), "map fence memory");
+    CHECK(rm_map_memory_dma(rm, hSub, hVA, base + H_FENCEMEM, 0, FENCE_BYTES, DMA_4KB | DMA_COHERENT, &c->fence_va), "map fence memory");
     memset(c->fence.ptr, 0, FENCE_BYTES);
 
     if (!doorbell) {
@@ -251,7 +273,7 @@ static int open_engine(struct channel *c, const struct rm_device *rm, const stru
         const uint32_t host[] = {
             PB_INC(SUBCH_HOST, NVC06F_SEMAPHOREA, 4), c->fence_va >> 32, (uint32_t)c->fence_va, 1, release,
         };
-        CHECK(channel_submit(c, host, sizeof host / sizeof *host), "submit Pascal host semaphore");
+        CHECK(channel_submit(c, host, sizeof host / sizeof *host), "submit host semaphore");
     } else {
         _Static_assert(NVC56F_SEM_ADDR_LO == NVCA6F_SEM_ADDR_LO &&
                        NVC56F_SEM_EXECUTE_OPERATION_RELEASE == NVCA6F_SEM_EXECUTE_OPERATION_RELEASE &&
@@ -263,6 +285,14 @@ static int open_engine(struct channel *c, const struct rm_device *rm, const stru
     }
 
     CHECK(channel_wait(c, 0, 1), "host semaphore");
+    if (split) {
+        uint32_t bind_video[] = {
+            PB_INC(SUBCH_KEPLER_VIDEO, NVCA6F_SET_OBJECT, 1), engine_id.classEngineID,
+            PB_INC(SUBCH_KEPLER_VIDEO, NVC9B0_SET_WATCHDOG_TIMER, 1), vp ? 0x0effffff : 0x13ffffff,
+        };
+        CHECK(channel_submit(c, bind_video, 4), "bind Kepler video engine");
+        return 0;
+    }
     if (copy) {
         uint32_t bind_copy[] = { PB_INC(SUBCH_COPY, NVCA6F_SET_OBJECT, 1), engine_id.classEngineID };
         CHECK(channel_submit(c, bind_copy, 2), "bind copy engine");
@@ -281,14 +311,21 @@ static int open_engine(struct channel *c, const struct rm_device *rm, const stru
 
 int channel_open(struct channel *c, const struct rm_device *rm, const struct rm_profile *profile)
 {
-    return open_engine(c, rm, profile, false);
+    return open_engine(c, rm, profile, PRIMARY);
+}
+
+int channel_open_vp(struct channel *c, const struct channel *decoder)
+{
+    if (!decoder->profile->reconstruction_class)
+        return -ENOTSUP;
+    return open_engine(c, decoder->rm, decoder->profile, RECONSTRUCTION);
 }
 
 int channel_open_copy(struct channel *c, const struct channel *decoder)
 {
     if (decoder->profile->copy_class != PASCAL_DMA_COPY_B)
         return -ENOTSUP;
-    return open_engine(c, decoder->rm, decoder->profile, true);
+    return open_engine(c, decoder->rm, decoder->profile, COPY);
 }
 
 int channel_detile(struct channel *c, uint64_t src, uint64_t dst, unsigned pitch,
@@ -335,7 +372,7 @@ int channel_invalidate(const struct channel *c)
 
 int channel_map(const struct channel *c, NvHandle handle, size_t bytes, NvU32 flags, uint64_t *va)
 {
-    return rm_map_memory_dma(c->rm->ctl, c->rm->client, c->rm->device, H_VA,
+    return rm_map_memory_dma(c->rm, c->rm->device, H_VA,
                              handle, 0, bytes, flags, va);
 }
 

@@ -12,6 +12,7 @@
      ((uint32_t)(subch) << 13) | ((uint32_t)(method) >> 2))
 #define SUBCH_HOST 0u
 #define SUBCH_NVDEC 2u
+#define SUBCH_KEPLER_VIDEO 4u
 
 enum {
     SYS_NONCONTIGUOUS = DRF_DEF(OS02, _FLAGS, _PHYSICALITY, _NONCONTIGUOUS),
@@ -70,6 +71,7 @@ struct channel {
 };
 
 int channel_open(struct channel *c, const struct rm_device *rm, const struct rm_profile *profile);
+int channel_open_vp(struct channel *c, const struct channel *decoder);
 int channel_open_copy(struct channel *c, const struct channel *decoder);
 int channel_detile(struct channel *c, uint64_t src, uint64_t dst, unsigned pitch,
                    unsigned rows, uint32_t serial);

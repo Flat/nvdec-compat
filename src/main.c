@@ -84,7 +84,7 @@ static struct test_result run_codec(void *context)
     bool mpeg4 = test->coverage == MPEG4_INTER || test->coverage == MPEG4_B;
     bool mpeg2 = test->coverage == MPEG2_INTER;
     bool av1 = !vp9 && !(h264 || hevc || vc1 || vp8 || mpeg4 || mpeg2);
-    bool direct_display = !vp9;
+    bool direct_display = !vp9 && !profile->reconstruction_class;
     const char *reference = vdpau && test->vdpau_ref ? test->vdpau_ref : test->software_ref;
     bool explicit_display = vp9_display;
     if (vp9 && (!profile->video.vp9_firmware_parser ||
@@ -95,10 +95,11 @@ static struct test_result run_codec(void *context)
     bool display = vp9_display || direct_display;
     bool native_display = vp9_display && native_mode != VP9_NATIVE_OFF;
     bool firmware_parser = native_display && native_mode != VP9_NATIVE_HOST;
-    enum { MPEG4_SOFTWARE_MAX_RGB_DELTA = 8, MPEG2_SOFTWARE_MAX_RGB_DELTA = 9 };
+    enum { MPEG4_SOFTWARE_MAX_RGB_DELTA = 8, MPEG2_SOFTWARE_MAX_RGB_DELTA = 9,
+           MPEG2_SOFTWARE_MAX_NV12_DELTA = 5 };
     unsigned limit = 0;
     if (!vdpau && mpeg2)
-        limit = MPEG2_SOFTWARE_MAX_RGB_DELTA;
+        limit = display ? MPEG2_SOFTWARE_MAX_RGB_DELTA : MPEG2_SOFTWARE_MAX_NV12_DELTA;
     else if (!vdpau && mpeg4)
         limit = MPEG4_SOFTWARE_MAX_RGB_DELTA;
     if (!rc) {
@@ -215,7 +216,7 @@ static struct test_result run_codec(void *context)
         printf(" ref=%s frames=%u", test->vdpau_ref && vdpau ? "vdpau" : av1 ? "dav1d" : (vp8 || vp9) ? "libvpx" : "ffmpeg", result.frames);
         if (!opts->verbose && !rc) {
             if (limit)
-                printf(" max-rgb-delta=%u/%u", result.max_delta, limit);
+                printf(" max-%s-delta=%u/%u", display ? "rgb" : "nv12", result.max_delta, limit);
             else
                 printf(" exact");
             if (display)
@@ -227,7 +228,7 @@ static struct test_result run_codec(void *context)
             printf(" diff-pixels=%" PRIu64, result.different);
         else
             printf(" diff=%" PRIu64 " max-delta=%u", result.different, result.max_delta);
-        if (mpeg2 || mpeg4)
+        if ((mpeg2 || mpeg4) && display)
             printf(" max-rgb-delta=%u", result.max_delta);
         if (test->coverage == SEGMENTATION_REUSE)
             printf(" segment-maps-written=%u displayed-map-reuses=%u",
@@ -375,8 +376,12 @@ static int run_report(const struct report_options *options)
             if (profile.fifo)
                 printf("  RM fifo=%04x decoder=%04x engine=%#x channel-abi=%s submission=%s\n",
                        profile.fifo, profile.decoder, profile.engine,
-                       abi == RM_CHANNEL_580 ? "R580" : abi == RM_CHANNEL_610 ? "R610" : "unknown",
+                       abi == RM_CHANNEL_470 ? "R470" : abi == RM_CHANNEL_580 ? "R580" :
+                       abi == RM_CHANNEL_610 ? "R610" : "unknown",
                        !profile.suite ? "disabled" : profile.usermode ? "token" : "GPPut");
+            if (profile.reconstruction_class)
+                printf("  MSVLD + MSPDEC (%04x)  NV12 readback, DMA-BUF/EGL untested\n",
+                       profile.reconstruction_class);
             if (options->peer && !profile.copy_class) {
                 printf("  interop FAIL (no verified copy engine on this profile)\n");
                 ++errors;
@@ -412,11 +417,15 @@ static int run_report(const struct report_options *options)
                     { "VP9 10-bit moving", "vp9-inter-10bit.ivf", "vp9-inter-10bit.p010", NULL, 10, true, VP9_INTER, NULL },
                     { "VP9 12-bit moving", "vp9-inter-12bit.ivf", "vp9-inter-12bit.p012", NULL, 12, true, VP9_INTER, NULL },
                 };
-                struct drm_preflight check = { &rm, options->peer };
-                struct test_result drm = run_isolated("DRM preflight", options->timeout,
-                                                      dmabuf_preflight, &check);
-                bool ready = drm.status == TEST_PASS;
-                errors += drm.status == TEST_FAIL;
+                bool split = profile.reconstruction_class != 0;
+                bool ready = true;
+                if (!split) {
+                    struct drm_preflight check = { &rm, options->peer };
+                    struct test_result drm = run_isolated("DRM preflight", options->timeout,
+                                                          dmabuf_preflight, &check);
+                    ready = drm.status == TEST_PASS;
+                    errors += drm.status == TEST_FAIL;
+                }
                 if (ready)
                     puts("\n  Decode");
                 else {
@@ -453,7 +462,7 @@ static int run_report(const struct report_options *options)
                         count_result(&plans, run_isolated(name, options->timeout, run_plan, &plan));
                     }
                 }
-                if (!options->peer) {
+                if (!options->peer && !split) {
                     ran_dma = true;
                     if (ready) {
                         putchar('\n');

@@ -83,6 +83,60 @@ engines and NVDEC0 (0x13) with capBits `0100000002000000`.
   images. P016, YUV444 and S416 were unadvertised and returned EGL_BAD_MATCH.
   This probe checks import only. The MPEG-2 tests below check actual pixels.
 
+## MPEG-2 on Kepler
+
+The GTX 760 (GK104, PCI `10de:1187`) passed both progressive 640×360
+fixtures on Fedora 45, Linux `7.3.8-300.fc45.x86_64`, R470.256.02.
+The [trace analysis](nvdec-compat.md#gtx-760-trace-on-r470) describes
+the vendor commands. The [direct implementation](../src/decode/mpeg2_kepler.c)
+uses the existing [TS parser](../src/decode/mpeg2_ts.c) and
+[reference and display-order logic](../src/decode/mpeg2.c).
+
+| Fixture | I / P / B | NV12 frames identical to VDPAU | Peak absolute sample difference vs software FFmpeg |
+|---|---|---:|---:|
+| `mpeg2-ip.ts` | 3 / 33 / 0 | 36 / 36 | 5 |
+| `mpeg2-ipb.ts` | 4 / 9 / 23 | 36 / 36 | 4 |
+
+[H.264 on Kepler](h264-nvdec.md#kepler-on-r470) uses the same
+[channel pair, workspace and surface comparison](../src/decode/kepler_video.c)
+with codec-specific setup buffers and reference slots.
+
+The VDPAU files were generated on an earlier test machine. FFmpeg CUDA
+hardware downloads on the GTX 760 matched both files byte for byte.
+The default software comparison allows five levels per NV12 sample.
+`--vdpau-reference` requires exact equality.
+
+1. Require GK104, R470, FIFO A06F, MSVLD 95B1 on BSP (0x13) and MSPDEC
+   95B2 on VP (0x1e). Create two channels in one RM client and GPU address
+   space. Each has its own push buffer, notifier, USERD mapping and fence.
+   R470 uses a 40-byte allocation envelope, a 56-byte DMA map and a
+   two-byte schedule control. The channel allocation prefix matches R580
+   through `engineType` at 0x80. RM infers the allocation length.
+2. Use one coherent system memory mapping for the work buffers and three
+   surfaces. Submit MSVLD on subchannel 4 with the picture header at 0x600,
+   stream parameters at 0x704, slice data at 0x708 and intermediate ring at
+   0x608. The slice table follows the stream parameters at byte offset 0x80.
+   Addresses in the picture methods use 256-byte units.
+3. Wait for MSVLD, then submit MSPDEC with the 0xe4-byte setup at 0x710.
+   Bind the same intermediate parameters and ring at 0x714 and 0x718.
+   Methods 0x72c, 0x730 and 0x734 select destination, forward and backward
+   surfaces respectively. The engines share a communication area across
+   pictures. No MSPPP channel is required for these fixtures.
+4. For each stage, set the semaphore address and value at 0x240 and issue
+   0x300 with value 1. In the serial implementation, using 3 from the
+   vendor's longer submission sequence signalled before reconstruction
+   finished. On a sampled P-picture the lower rows were still zero at
+   that point. Using `EXECUTE=1` for both stages resolved the mismatch.
+   The exact semantics of the remaining firmware control bits are unknown.
+5. The verification loop reads each plane as two fields of row-major
+   16×16-byte tiles. Y starts at 0 and UV at 0x3c000. The odd lines start
+   0x1e000 and 0xf000 bytes after their respective plane bases. For byte
+   column `x` and plane row `y`, add
+   `(y / 32) * 16 * 640 + (x / 16) * 256 + ((y / 2) % 16) * 16 + x % 16`
+   to the selected field base using integer division. This checks all
+   visible samples without changing the reference surfaces. It establishes
+   no DMA-BUF modifier or EGL compatibility.
+
 ## MPEG-2 on Pascal and Blackwell
 
 The VDPAU archives listed the two streams in opposite orders. Matching by
@@ -161,7 +215,7 @@ is already present in 595.44.02. Keep this decision independent of channel
 allocation. These checks establish header compatibility. Live test results
 are recorded separately in the [README](../README.md#gpu-support).
 
-### Why direct submission starts at R580
+### DMA mapping before R580
 
 The ABI probe also covered all 168 local release tags from 515.43.04
 through 575.64.05. Each uses a 56-byte [NVOS46_PARAMETERS](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/575.64.05/src/common/sdk/nvidia/inc/nvos.h#L2133-L2147)
@@ -170,9 +224,8 @@ request size and [reject mismatches](https://github.com/NVIDIA/open-gpu-kernel-m
 [580.65.06](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/580.65.06/src/common/sdk/nvidia/inc/nvos.h#L2167-L2183)
 added `flags2` and `kindOverride`. This moved `dmaOffset` from 0x28 to
 0x30 and `status` from 0x30 to 0x38. [rm_map_memory_dma](../src/rm.c)
-sends the 64-byte request even for the channel error notifier, before
-decoding starts. The [tracer](../src/trace/rm_layout.h) reads both DMA
-layouts by ioctl size. This does not enable direct submission on older drivers.
+sends 56 bytes on R470 and 64 bytes on the supported modern branches. The [tracer](../src/trace/rm_layout.h) reads both DMA
+layouts by ioctl size. R515 through R575 remain inventory-only.
 
 | Branches | DMA map bytes | Channel bytes | Memory allocation bytes | DRM GET_DEV_INFO bytes |
 |---|---:|---:|---:|---:|
@@ -232,11 +285,12 @@ nothing about the decoder's firmware descriptor layout.
 
 The tester prints the full driver version but uses its leading number to
 select the [channel allocation ABI](../src/rm_channel_580.h) from the
-table above. The report identifies the layout by the earliest supported
+table above or the separate R470 path. The report identifies the layout by the earliest supported
 branch that uses it. Other branches remain inventory-only for direct
 submission. The tracer can still capture another client's calls.
 
-[Profile selection](../src/rm_profile.c) checks for NVDEC0 and takes the
+[Profile selection](../src/rm_profile.c) handles GK104 on R470 separately.
+On modern profiles it checks for NVDEC0 and takes the
 first complete row below. GPU model and chip IDs are informational.
 
 | FIFO | USERMODE | Decoder | Submission | Codec suite |

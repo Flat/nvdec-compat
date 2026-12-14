@@ -6,6 +6,8 @@
 #include <alloc/alloc_channel.h>
 
 /* NVIDIA 580.196.11 alloc_channel.h, before hHandleVASpace was inserted.
+ * The R470 A06F capture has the same prefix through engineType. RM infers
+ * its own class-specific allocation length. The R470 tail is unknown.
  * Keep the entire output buffer even though we only set fields through engineType. */
 struct rm_channel_580 {
     NvHandle hObjectError, hObjectBuffer;
@@ -28,11 +30,12 @@ _Static_assert(sizeof(NV_CHANNEL_ALLOC_PARAMS) == 0x178 &&
 
 /* Tag 610.43.02 introduced hHandleVASpace. Keep unexamined branches
  * inventory-only even when the FIFO and decoder classes match. */
-enum rm_channel_abi { RM_CHANNEL_UNKNOWN, RM_CHANNEL_580, RM_CHANNEL_610 };
+enum rm_channel_abi { RM_CHANNEL_UNKNOWN, RM_CHANNEL_470, RM_CHANNEL_580, RM_CHANNEL_610 };
 
 static inline enum rm_channel_abi rm_channel_abi_for_branch(unsigned branch)
 {
     switch (branch) {
+    case 470: return RM_CHANNEL_470;
     case 580:
     case 590:
     case 595: return RM_CHANNEL_580;
@@ -48,7 +51,7 @@ static inline enum rm_channel_abi rm_channel_abi_for_branch(unsigned branch)
 static inline bool rm_channel_uses_580(unsigned branch, size_t declared)
 {
     return declared ? declared == sizeof(struct rm_channel_580) :
-                      rm_channel_abi_for_branch(branch) == RM_CHANNEL_580;
+                      (branch == 470 || rm_channel_abi_for_branch(branch) == RM_CHANNEL_580);
 }
 
 union rm_channel_params {
@@ -69,7 +72,7 @@ static inline void *rm_channel_init(union rm_channel_params *out, unsigned branc
     enum rm_channel_abi abi = rm_channel_abi_for_branch(branch);
     if (abi == RM_CHANNEL_UNKNOWN)
         return NULL;
-    if (abi == RM_CHANNEL_580) {
+    if (abi == RM_CHANNEL_470 || abi == RM_CHANNEL_580) {
         out->legacy = (struct rm_channel_580)CHANNEL_FIELDS;
         return &out->legacy;
     }

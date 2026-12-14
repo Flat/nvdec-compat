@@ -3,6 +3,8 @@
 #include "report.h"
 #include "nvdec_classes.h"
 #include <class/clc06f.h>
+#include <class/cla06f.h>
+#include "kepler.h"
 #include <classes/dma-copy/clc1b5.h>
 #include <class/clc56f.h>
 #include <class/clc361.h>
@@ -61,6 +63,18 @@ static bool available(const struct gpu_info *gpu, const struct rm_profile *profi
 
 struct rm_profile rm_select_profile(const struct gpu_info *gpu, unsigned branch)
 {
+    if (branch == 470 && gpu->arch.architecture == 0xe0 && gpu->arch.implementation == 4 &&
+        gpu_has_class(gpu, KEPLER_CHANNEL_GPFIFO_A) && gpu_has_class(gpu, GK104_MSVLD) &&
+        gpu_has_class(gpu, GK104_MSPDEC) && gpu_has_engine(gpu, NV2080_ENGINE_TYPE_BSP) &&
+        gpu_has_engine(gpu, NV2080_ENGINE_TYPE_VP))
+        return (struct rm_profile){
+            .fifo = KEPLER_CHANNEL_GPFIFO_A, .decoder = GK104_MSVLD,
+            .engine = NV2080_ENGINE_TYPE_BSP, .reconstruction_class = GK104_MSPDEC,
+            .suite = RM_TEST_MPEG12 | RM_TEST_H264,
+        };
+    /* R470 has only been exercised with the split GK104 path. */
+    if (branch == 470)
+        return (struct rm_profile){0};
     for (size_t i = 0; i < sizeof paths / sizeof *paths; ++i) {
         if (!available(gpu, &paths[i]))
             continue;

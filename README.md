@@ -6,7 +6,7 @@ The tester reports your hardware and driver versions. When the driver branch and
 
 ## GPU support
 
-**The table records hardware we’ve tested.** Other GPUs can run direct decoding when they expose the same required classes and NVDEC engine on driver branches **R580, R590, R595, R610, R615 or R620**. Patch versions can vary. See [how profiles are selected](docs/rm-portability.md#profile-selection). If the suite skips your GPU, [send a trace](#capture-a-trace-and-report-a-problem).
+**The table records hardware we’ve tested.** The GTX 760 has a separate R470 MPEG-2 and H.264 profile that compares NV12 samples in display order and skips DRM and EGL. Other GPUs can run direct decoding when they expose the same required classes and NVDEC engine on driver branches **R580, R590, R595, R610, R615 or R620**. Patch versions can vary. See [how profiles are selected](docs/rm-portability.md#profile-selection). If the suite skips your GPU, [send a trace](#capture-a-trace-and-report-a-problem).
 
 | Architecture | Example GPUs | Direct decode status | Verified chip and Linux driver |
 | --- | --- | --- | --- |
@@ -22,7 +22,8 @@ The tester reports your hardware and driver versions. When the driver branch and
 | Pascal | **GeForce GTX 1060** | ✅ Verified | GP106 · `580.196.11` |
 | Pascal | GeForce GTX 1070, GTX 1080 | ❓ Untested | — |
 | Maxwell | GeForce GTX 750 Ti, GTX 960, GTX 980 | ❓ Untested | — |
-| Kepler | GeForce GTX 680, GTX 760, GTX 780 | ❓ Untested | — |
+| Kepler | **GeForce GTX 760** | ✅ [MPEG-2](docs/rm-portability.md#mpeg-2-on-kepler) and [H.264](docs/h264-nvdec.md#kepler-on-r470) decode | GK104 · `470.256.02` |
+| Kepler | GeForce GTX 680, GTX 780 | ❓ Untested | — |
 | Fermi | GeForce GTX 480, GTX 580 | ❓ Untested | — |
 | Tesla | GeForce GTX 280, GTX 285 | ❓ Untested | — |
 
@@ -91,7 +92,7 @@ The report records the Git revisions used to build the tester and both NVIDIA he
 
 ### Headless and SSH sessions
 
-The tests use offscreen EGL. No display server is required. Before decoding,
+The display tests use offscreen EGL. No display server is required. Before a display test,
 the tester opens the matching DRM render node for reading and writing and
 checks NVIDIA DRM allocation support. If access is denied, the report shows
 the device path, group and mode when available. Decode and DMA-BUF checks

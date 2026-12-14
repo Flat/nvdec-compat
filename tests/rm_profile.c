@@ -1,4 +1,6 @@
 #include "report.h"
+#include "kepler.h"
+#include <class/cla06f.h>
 #include "channel.h"
 #include <class/clc7b0.h>
 #include "rm_profile.h"
@@ -95,8 +97,33 @@ static void check_ampere(void)
     assert(nvdec_encode(&p.video, words, 5, methods, 3) == -EINVAL);
 }
 
+static void check_kepler(void)
+{
+    struct gpu_info gpu = {
+        .arch = { .architecture = 0xe0, .implementation = 4 },
+        .classes = { .numClasses = 3, .classList = {
+            KEPLER_CHANNEL_GPFIFO_A, GK104_MSVLD, GK104_MSPDEC } },
+        .engines = { .engineCount = 2, .engineList = {
+            NV2080_ENGINE_TYPE_BSP, NV2080_ENGINE_TYPE_VP } },
+    };
+    struct rm_profile p = rm_select_profile(&gpu, 470);
+    assert(p.suite == (RM_TEST_MPEG12 | RM_TEST_H264) && p.decoder == GK104_MSVLD);
+    assert(p.reconstruction_class == GK104_MSPDEC && !p.usermode && !p.copy_class);
+    assert(!rm_select_profile(&gpu, 580).suite);
+    union rm_channel_params params = {0};
+    assert(rm_channel_init(&params, 470, 7, 8, 0x1000a0000ULL, 64, 0,
+                           NV2080_ENGINE_TYPE_VP) == &params.legacy);
+    assert(params.legacy.engineType == NV2080_ENGINE_TYPE_VP);
+    gpu.engines.engineCount = 1;
+    assert(!rm_select_profile(&gpu, 470).suite);
+    gpu.engines.engineCount = 2;
+    gpu.classes.numClasses = 2;
+    assert(!rm_select_profile(&gpu, 470).suite);
+}
+
 int main(void)
 {
+    check_kepler();
     check_channel_layouts();
     check_ampere();
     struct gpu_info gpu = {
@@ -115,7 +142,8 @@ int main(void)
         assert(p.video.native_nv12 == 9 && p.video.vp9_extension == 6);
         assert(p.video.intra_top && p.video.scratch_4dc && p.video.vp9_firmware_parser);
     }
-    /* Architecture and chip IDs are inventory only. */
+    assert(!rm_select_profile(&gpu, 470).suite);
+    /* Modern profiles use classes and engines for selection. */
     gpu.arch = (NV2080_CTRL_MC_GET_ARCH_INFO_PARAMS){0};
     assert(rm_select_profile(&gpu, 620).suite == RM_FULL_SUITE);
     p = rm_select_profile(&gpu, 999);

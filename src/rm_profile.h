@@ -35,6 +35,7 @@ struct nvdec_config {
 
 struct rm_profile {
     NvU32 fifo, usermode, decoder, engine, copy_class;
+    NvU32 reconstruction_class; /* Separate MSPDEC channel on GK104. */
     struct nvdec_config video;
     enum rm_suite suite;
 };

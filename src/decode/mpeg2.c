@@ -1,5 +1,6 @@
 #include "codec.h"
 #include "mpeg2_ts.h"
+#include "kepler_video.h"
 #include "dmabuf.h"
 #include "dmabuf_display.h"
 
@@ -71,12 +72,22 @@ static int submit_mpeg_picture(struct channel *c, uint32_t index, bool mpeg1,
     return channel_submit_picture(c, words, sizeof words / sizeof *words, index);
 }
 
+static int compare_picture(struct kepler_video *k, struct dmabuf_display *display,
+                           unsigned slot, FILE *expected, struct decode_result *result)
+{
+    if (k->memory.ptr)
+        return kepler_video_compare(k, slot, expected, result);
+    return dmabuf_display_compare(display, slot, H_SURFACE + slot, expected, result);
+}
+
 #define CHECK(expr, label) do { result->step = (label); rc = (expr); if (rc) goto done; } while (0)
 
 int mpeg2_test(struct channel *c, const char *dir, const char *sample, const char *reference,
                bool mpeg1, const char *peer, struct decode_result *result)
 {
     /* Each suite case uses a fresh RM client/channel so handles and fences start clean. */
+    struct kepler_video k = {0};
+    bool split = c->profile->reconstruction_class != 0;
     rm_mapping picture = {0}, stream = {0};
     uint64_t picture_va, stream_va, va[SURFACE_COUNT];
     struct mpeg2_reader reader = {0};
@@ -97,28 +108,38 @@ int mpeg2_test(struct channel *c, const char *dir, const char *sample, const cha
     }
     CHECK(mpeg2_read_ts(path, &reader), "parse transport stream");
     reader.mpeg1 = mpeg1;
-    CHECK(channel_sysmem(c, H_PICTURE, SETUP_BYTES, &picture), "allocate picture setup");
-    CHECK(channel_sysmem(c, H_STREAM, STREAM_BYTES, &stream), "allocate bitstream");
-    CHECK(channel_map(c, H_PICTURE, SETUP_BYTES, DMA_DEFER_TLB | DMA_4KB, &picture_va), "map picture setup");
-    CHECK(channel_map(c, H_STREAM, STREAM_BYTES, DMA_DEFER_TLB | DMA_4KB | DMA_COHERENT, &stream_va), "map bitstream");
-    for (unsigned i = 0; i < SURFACE_COUNT; ++i) {
-        CHECK(dmabuf_alloc_vram(c->rm, H_SURFACE + i, VRAM_SURFACE_BYTES), "allocate MPEG VRAM");
-        CHECK(channel_map(c, H_SURFACE + i, VRAM_SURFACE_BYTES, DMA_DEFER_TLB | DMA_4KB,
-                          &va[i]), "map MPEG VRAM");
+    if (split) {
+        if (mpeg1 || peer)
+            CHECK(-ENOTSUP, "Kepler MPEG-2 readback only");
+        rc = kepler_video_open(&k, c, va, SURFACE_COUNT);
+        if (rc) {
+            result->step = k.step;
+            goto done;
+        }
+    } else {
+        CHECK(channel_sysmem(c, H_PICTURE, SETUP_BYTES, &picture), "allocate picture setup");
+        CHECK(channel_sysmem(c, H_STREAM, STREAM_BYTES, &stream), "allocate bitstream");
+        CHECK(channel_map(c, H_PICTURE, SETUP_BYTES, DMA_DEFER_TLB | DMA_4KB, &picture_va), "map picture setup");
+        CHECK(channel_map(c, H_STREAM, STREAM_BYTES, DMA_DEFER_TLB | DMA_4KB | DMA_COHERENT, &stream_va), "map bitstream");
+        for (unsigned i = 0; i < SURFACE_COUNT; ++i) {
+            CHECK(dmabuf_alloc_vram(c->rm, H_SURFACE + i, VRAM_SURFACE_BYTES), "allocate MPEG VRAM");
+            CHECK(channel_map(c, H_SURFACE + i, VRAM_SURFACE_BYTES, DMA_DEFER_TLB | DMA_4KB,
+                              &va[i]), "map MPEG VRAM");
+        }
+        CHECK(channel_invalidate(c), "invalidate GPU TLB");
+        if (peer)
+            CHECK(dmabuf_display_open_peer(&display, c, peer, va, SURFACE_COUNT, VRAM_SURFACE_BYTES,
+                                           &result->display_native_modifier), "open peer EGL renderer");
+        else
+            CHECK(dmabuf_display_open(&display, c, TEST_WIDTH, TEST_HEIGHT, TEST_UV_OFFSET, 8,
+                                      SURFACE_COUNT, VRAM_SURFACE_BYTES, &result->display_native_modifier,
+                                      true, false), "open MPEG EGL renderer");
+        const uint32_t init[] = {
+            PB_INC(SUBCH_NVDEC, NVC9B0_SET_APPLICATION_ID, 1), NVC9B0_SET_APPLICATION_ID_ID_MPEG12,
+            PB_INC(SUBCH_NVDEC, NVC9B0_SET_WATCHDOG_TIMER, 1), 0x0fffffff,
+        };
+        CHECK(channel_submit(c, init, sizeof init / sizeof *init), "select MPEG-1/2 application");
     }
-    CHECK(channel_invalidate(c), "invalidate GPU TLB");
-    if (peer)
-        CHECK(dmabuf_display_open_peer(&display, c, peer, va, SURFACE_COUNT, VRAM_SURFACE_BYTES,
-                                       &result->display_native_modifier), "open peer EGL renderer");
-    else
-        CHECK(dmabuf_display_open(&display, c, TEST_WIDTH, TEST_HEIGHT, TEST_UV_OFFSET, 8,
-                              SURFACE_COUNT, VRAM_SURFACE_BYTES, &result->display_native_modifier,
-                              true, false), "open MPEG EGL renderer");
-    const uint32_t init[] = {
-        PB_INC(SUBCH_NVDEC, NVC9B0_SET_APPLICATION_ID, 1), NVC9B0_SET_APPLICATION_ID_ID_MPEG12,
-        PB_INC(SUBCH_NVDEC, NVC9B0_SET_WATCHDOG_TIMER, 1), 0x0fffffff,
-    };
-    CHECK(channel_submit(c, init, sizeof init / sizeof *init), "select MPEG-1/2 application");
     while ((next = mpeg2_next_picture(&reader, &parsed)) > 0) {
         unsigned type = parsed.setup.picture_coding_type;
         if ((type == MPEG2_PICTURE_P && latest < 0) || (type == MPEG2_PICTURE_B && older < 0))
@@ -129,20 +150,29 @@ int mpeg2_test(struct channel *c, const char *dir, const char *sample, const cha
         int forward = type == MPEG2_PICTURE_B ? older : type == MPEG2_PICTURE_P ? latest : dest;
         int backward = type == MPEG2_PICTURE_I ? dest : latest;
         CHECK(set_surface_layout(&parsed.setup), "configure picture");
-        uint32_t *offsets = (uint32_t *)((char *)picture.ptr + SLICE_TABLE_OFFSET);
-        int bytes = mpeg2_fill_slices(&parsed, offsets, (SETUP_BYTES - SLICE_TABLE_OFFSET) / 4,
-                                     stream.ptr, STREAM_BYTES);
-        CHECK(bytes < 0 ? bytes : 0, "copy slices");
-        parsed.setup.stream_len = bytes;
-        memcpy(picture.ptr, &parsed.setup, sizeof parsed.setup);
-        CHECK(submit_mpeg_picture(c, ++index, mpeg1, picture_va, stream_va, va[dest],
-                                   va[forward], va[backward]), "submit/wait picture");
+        ++index;
+        if (split) {
+            rc = mpeg2_kepler_submit(&k, c, index, &parsed, va[dest], va[forward], va[backward]);
+            if (rc) {
+                result->step = k.step;
+                goto done;
+            }
+        } else {
+            uint32_t *offsets = (uint32_t *)((char *)picture.ptr + SLICE_TABLE_OFFSET);
+            int bytes = mpeg2_fill_slices(&parsed, offsets, (SETUP_BYTES - SLICE_TABLE_OFFSET) / 4,
+                                         stream.ptr, STREAM_BYTES);
+            CHECK(bytes < 0 ? bytes : 0, "copy slices");
+            parsed.setup.stream_len = bytes;
+            memcpy(picture.ptr, &parsed.setup, sizeof parsed.setup);
+            CHECK(submit_mpeg_picture(c, index, mpeg1, picture_va, stream_va, va[dest],
+                                       va[forward], va[backward]), "submit/wait picture");
+        }
         ++result->types[type];
         if (type == MPEG2_PICTURE_B) {
-            CHECK(dmabuf_display_compare(display, dest, H_SURFACE + dest, expected, result), "compare B picture");
+            CHECK(compare_picture(&k, display, dest, expected, result), "compare B picture");
         } else {
             if (latest >= 0)
-                CHECK(dmabuf_display_compare(display, latest, H_SURFACE + latest, expected, result), "compare anchor picture");
+                CHECK(compare_picture(&k, display, latest, expected, result), "compare anchor picture");
             older = latest;
             latest = dest;
         }
@@ -151,9 +181,10 @@ int mpeg2_test(struct channel *c, const char *dir, const char *sample, const cha
     CHECK(mpeg1 && (!result->types[1] || !result->types[2] || !result->types[3]) ? -EINVAL : 0,
           "check MPEG-1 I/P/B coverage");
     CHECK(latest < 0 ? -EINVAL : 0, "check final anchor");
-    CHECK(dmabuf_display_compare(display, latest, H_SURFACE + latest, expected, result), "compare final anchor");
+    CHECK(compare_picture(&k, display, latest, expected, result), "compare final anchor");
     CHECK(result->frames != index || fgetc(expected) != EOF || ferror(expected) ? -EIO : 0, "check reference frame count");
 done:
+    kepler_video_close(&k);
     dmabuf_display_close(display);
     if (expected)
         fclose(expected);

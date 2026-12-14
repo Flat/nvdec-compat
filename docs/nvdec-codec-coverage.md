@@ -43,6 +43,8 @@ The in-tree [C9B0 method definitions](../open-gpu-doc/classes/video/clc9b0.h) an
 | Field pictures, interlaced frame pictures, top/bottom field order, repeat-first-field and pulldown | Missing in current suite. Reader rejects non-progressive pictures and repeated fields. Historical layout experiments do not verify an interlaced decode/display path |
 | MPEG-2 4:2:2 and profiles beyond Simple/Main | Unknown for target hardware and outside published scope above |
 
+[GK104 on R470](rm-portability.md#mpeg-2-on-kepler) verified both MPEG-2 fixtures through native decoder surface readback. All 72 frames matched the VDPAU NV12 bytes in display order. DMA-BUF export and EGL display remain untested on this path.
+
 Both MPEG-2 fixtures passed native NV12 EGL verification against VDPAU on [GP106 and GB205](rm-portability.md#mpeg-2-on-pascal-and-blackwell). All 72 displayed frames per GPU matched exactly in RGB using the same VRAM surfaces for decode, references and display. Peak RGB deltas against FFmpeg software were 8 for I/P and 9 for I/P/B on both GPUs. [MPEG-2 implementation and layout experiments](mpeg2-nvdec.md) · [TS reader](../src/decode/mpeg2_ts.c)
 
 The retired MPEG-1 fixture matched the VDPAU reference in display order for all 36 frames through native NV12 EGL import. [MPEG-1 implementation and verification](mpeg1-nvdec.md)
@@ -104,6 +106,12 @@ GP106 on 580.196.11 and GB205 on 615.78.08 matched VDPAU on all 12 progressive A
 [VC-1 firmware descriptor](../open-gpu-doc/classes/video/nvdec_drv.h#L1013) · [NVDECODE profile support](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.1/nvdec-video-decoder-api-prog-guide/index.html#supported-codecs)
 
 ## H.264 / AVC
+
+[GK104 on R470.256.02](h264-nvdec.md#kepler-on-r470) matched every NV12
+byte on the 12-frame I/P fixture against FFmpeg software, VDPAU and the
+GTX 760 hardware reference. A separate 70-frame run also verified frame
+number wrap and IDR reset against FFmpeg software. Both tests used
+system memory readback. EGL and DMA-BUF remain untested on GK104.
 
 GP106 on 580.196.11 and GB205 on 615.78.08 passed all 12 progressive Constrained Baseline pictures (one IDR and eleven P) against VDPAU with zero differing RGB pixels. Native NV12 EGL sampling reused both VRAM surfaces used for decode and prediction. Both VDPAU reference files matched the FFmpeg software reference byte for byte. [H.264 decode and EGL notes](h264-nvdec.md)
 

@@ -3,8 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Split video classes are for tracing only. */
-enum { GK104_MSVLD = 0x95b1, GK104_MSPDEC = 0x95b2, GF100_MSPPP = 0x90b3 };
+#include "../kepler.h"
 const char *video_class_name(uint32_t cls);
 void submission_snapshot(unsigned status);
 void submission_after_map(unsigned status);
