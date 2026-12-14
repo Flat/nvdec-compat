@@ -206,15 +206,14 @@ FFmpeg decoded on the GTX 760 in [issue 3](https://github.com/elFarto/nvdec-comp
 and all six FFmpeg runs. Share the archive even if a capture is incomplete.
 
 The [R470 trace](../src/trace/submission.c) follows three A06F channels.
-The setup methods below are based on Nouveau and await confirmation with
-the proprietary driver. Each setup dump is a window of up to 1 KiB,
+Each setup dump is a window of up to 1 KiB,
 limited by the readable mapping. It may include adjacent data.
 
 | Engine | Class | Capture |
 |---|---|---|
-| [MSVLD](https://github.com/chaotic-cx/mesa-mirror/blob/main/src/gallium/drivers/nouveau/nvc0/nvc0_video_bsp.c) | 0x95b1 | Bitstream commands and picture parameters at method 0x400 |
+| [MSVLD](https://github.com/chaotic-cx/mesa-mirror/blob/main/src/gallium/drivers/nouveau/nvc0/nvc0_video_bsp.c) | 0x95b1 | Bitstream commands and codec-specific picture parameters (below) |
 | [MSPDEC](https://github.com/chaotic-cx/mesa-mirror/blob/main/src/gallium/drivers/nouveau/nvc0/nvc0_video_vp.c) | 0x95b2 | Reconstruction commands and picture parameters at method 0x710 |
-| [MSPPP](https://github.com/chaotic-cx/mesa-mirror/blob/main/src/gallium/drivers/nouveau/nvc0/nvc0_video_ppp.c) | 0x90b3 | Post-processing commands including plane addresses, without dumping pixels |
+| [MSPPP](https://github.com/chaotic-cx/mesa-mirror/blob/main/src/gallium/drivers/nouveau/nvc0/nvc0_video_ppp.c) | 0x90b3 | Post-processing channel commands, without dumping pixels |
 
 On all six inputs in the [second GTX 760 report](https://github.com/elFarto/nvdec-compat/issues/3#issuecomment-7703039499),
 the tracer found the three rings but could not read them. For tracked RM
@@ -223,6 +222,26 @@ a private pipe. This lets the kernel copy readable device memory without
 pinning its pages. The log records the read method for each ring, pushbuffer
 and setup. `no-gpu-map` means the tracer could not resolve the GPU address.
 `no-cpu-map` means it found the allocation but lacks a CPU mapping for that range.
+
+The [third GTX 760 report](https://github.com/elFarto/nvdec-compat/issues/3#issuecomment-7703664147)
+confirmed pipe reads for all six fixtures. All 89 MSVLD picture submissions
+selected a codec at method `0x200` and programmed a mapped address one
+256-byte unit below the address at `0x704`. The method carrying that address
+varied by codec.
+
+| Codec | Selector | MSVLD setup method | Pictures |
+|---|---|---|---:|
+| H.264 | 3 | `0x400` | 12 |
+| VC-1 | 2 | `0x500` | 12 |
+| MPEG-2 | 1 | `0x600` | 37 |
+| MPEG-4 Part 2 | 4 | `0xe00` | 28 |
+
+Build `1fc4913` captured all 89 MSPDEC setups and only the 12 H.264
+MSVLD setups. The other three MSVLD methods are inferred from the commands
+and still need a new capture to check the pointed-to bytes. Each fixture
+included four MSPPP initialization submissions without a per-picture
+MSPPP execute. A nonzero MSPPP count alone does not establish that the
+driver post-processed any frames.
 
 The tracer checks for delayed submissions after `cuvidMapVideoFrame64`
 (`callback=map`). For a split-engine capture to pass, `capture.txt` must

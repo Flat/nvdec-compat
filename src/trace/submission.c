@@ -360,6 +360,21 @@ static void dump_buffer(FILE *f, uint32_t client, const char *name, uint64_t va,
     }
 }
 
+/* GK104 R470 selects a different MSVLD method block for each codec.
+ * Its first word points at picture parameters in 256-byte units. */
+static bool msvld_picture_method(unsigned method)
+{
+    switch (method) {
+    case 0x400: /* H.264 */
+    case 0x500: /* VC-1 */
+    case 0x600: /* MPEG-2 */
+    case 0xe00: /* MPEG-4 Part 2 */
+        return true;
+    default:
+        return false;
+    }
+}
+
 static void decode_methods(FILE *f, struct fifo *fifo, const uint32_t *words, unsigned count)
 {
     struct picture_methods *sub = fifo->subchannel;
@@ -383,7 +398,7 @@ static void decode_methods(FILE *f, struct fifo *fifo, const uint32_t *words, un
                 continue;
             if (fifo->cls == GK104_MSVLD || fifo->cls == GK104_MSPDEC) {
                 bool bsp = fifo->cls == GK104_MSVLD;
-                if (m == (bsp ? 0x400 : 0x710))
+                if (bsp ? msvld_picture_method(m) : m == 0x710)
                     sub[s].setup = (uint64_t)value << 8;
                 if (m == 0x300 && sub[s].setup) {
                     dump_buffer(f, fifo->client, "picture setup", sub[s].setup, 1024,

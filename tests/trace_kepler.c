@@ -86,6 +86,20 @@ int main(void)
         memory[offset / 4] = (pb - memory) * 4;
         memory[offset / 4 + 1] = 1 | ((n + 2) << 10);
     }
+    /* R470 programs MSVLD on subchannel 4. Exercise the other three
+     * codec blocks alongside the H.264 packet above. */
+    static const uint32_t headers[] = {0x20018180, 0x20018380, 0x20018140};
+    for (unsigned i = 0; i < 3; ++i) {
+        uint32_t *pb = memory + 256 + i * 16;
+        pb[0] = headers[i];
+        pb[1] = 0x1000040 + i * 16;
+        pb[2] = 0x200180c0;
+        pb[3] = 3;
+        unsigned slot = 0x20000 / 4 + (i + 1) * 2;
+        memory[slot] = (pb - memory) * 4;
+        memory[slot + 1] = 1 | (4 << 10);
+    }
+    userd[0][(0x400 + 0x8c) / 4] = 4;
     uint32_t unmap[10] = {1, 2, 4, 3, [7] = 1, [8] = 1};
     EVENT(0x58, unmap, NULL, 0); /* Failed unmap leaves the ring visible. */
     submission_snapshot(0);
@@ -118,7 +132,10 @@ int main(void)
     assert(strstr(log, "sizing=MSVLD-window\n    0000: 00 00 cd ab"));
     assert(strstr(log, "sizing=MSPDEC-window\n    0000: 01 00 cd ab"));
     assert(!strstr(log, "picture setup va=0x100003000"));
-    assert(!strstr(log, "submission=4"));
+    assert(strstr(log, "picture setup va=0x100004000 bytes=1024"));
+    assert(strstr(log, "picture setup va=0x100005000 bytes=1024"));
+    assert(strstr(log, "picture setup va=0x100006000 bytes=1024"));
+    assert(!strstr(log, "submission=7"));
     assert(strstr(log, "unavailable engine=MSVLD read=no-cpu-map"));
     assert(strstr(log, "unavailable engine=MSVLD read=pipe bytes=0/16384"));
     assert(strstr(log, "render=3 channel=0xa GPFIFO va=0x100020000 unavailable engine=MSVLD read=no-gpu-map"));
